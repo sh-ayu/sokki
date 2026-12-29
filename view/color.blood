@@ -1,0 +1,51 @@
+namespace sokkiview
+
+priv fn brightness(c: u32) -> f64 {
+    let y = 0.0f64
+    for (s, w) in [(16u32, 0.2126f64), (8u32, 0.7152f64), (0u32, 0.0722f64)] {
+        y += w * to_linear(((c >> s) & 255).to_f64() / 255.0)
+    }
+    y
+}
+
+priv fn custom_palette(c: u32) -> Palette {
+    let y = brightness(c)
+    let light = y >= 0.179
+    let fg: u32 = if light { 0 } else { 0xffffff }
+    let edge: u32 = if light { 0xffffff } else { 0 }
+    let lift = (c & 0xfefefe) / 2 + (toward(edge, c) & 0xfefefe) / 2
+    let subtle = if y < 0.06 { 0xdededeu32 } else if y > 0.4 { 0x333333u32 } else { fg }
+    Palette { ground: c, lift, ink: fg, quiet: subtle, faded: subtle, mark: fg, light }
+}
+
+pub fn Look.base(l: Look) -> Palette {
+    if l.personal { custom_palette(l.custom) } else { l.theme.palette() }
+}
+
+/// 中間色は透過を抑えて文字との明度差を守る。
+priv fn custom_tint(c: u32) -> f32 {
+    let y = brightness(c)
+    if y < 0.04 || y > 0.55 { 0.82 } else if y < 0.1 || y > 0.3 { 0.94 } else { 0.995 }
+}
+
+priv fn color_editor(m: Model, side: f32, mut v: ui.View<Msg>) {
+    let c = if m.editing_color { m.draft_color } else { m.look.custom }
+    let p = custom_palette(c)
+    choice(m, "custom", "カスタム", m.look.personal, m.look.face.text(), p, rgb(c), rgb(p.lift), .Customize, mut v)
+    if !m.editing_color { return }
+    let st = v.style(ui.Style { pad: ui.Insets.xy(side, 8.0), bg: .Some(rgb(c)) })
+    let label = v.style(ink(16.0, m.look.face.text(), p.ink))
+    let mode: ui.tokens.Theme = if p.light { .Light } else { .Dark }
+    v.col("rgb", ui.Box { style: st }) { mut v =>
+        for (key, shift) in [("R", 16u32), ("G", 8u32), ("B", 0u32)] {
+            let n = (c >> shift) & 255
+            v.row(key, ui.Box { min_h: 44.0, gap: 10.0, align: .Center }) { mut v =>
+                v.text_box("key", key, .Fixed(18.0), .Hug, label)
+                ui.kit.slider(mut v, "channel", key, n.to_f32(), ui.kit.SliderSpec { max: 255.0, step: 1.0, width: 180.0 }, mode, |x| .Channel(shift, x))
+                v.text_box("value", "$n", .Fill, .Hug, label)
+            }
+        }
+        let apply = v.style(ui.Style { pad: ui.Insets.xy(16.0, 10.0), bg: .Some(rgb(p.ink)), radius: 6.0, ..ink(16.0, m.look.face.bold(), c) })
+        v.button_styled("apply", "適用", apply, .SaveColor)
+    }
+}

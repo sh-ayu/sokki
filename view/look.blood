@@ -25,7 +25,7 @@ pub struct Palette {
 }
 
 @derive(Copy)
-pub struct Look { pub theme: Theme = .Green, pub face: Face = .Gothic, pub back: Back = .Solid }
+pub struct Look { pub personal: bool = false, pub custom: u32 = 0x345465, pub theme: Theme = .Green, pub face: Face = .Gothic, pub back: Back = .Solid }
 
 /// look.json の中身。Android の入力欄やウィジェットは Java が描くため、色と書体の実際の値も書いておく。
 @derive(std.Json)
@@ -40,6 +40,8 @@ pub struct Saved {
     pub text: str
     pub bold: str
     /// 後から足した項目。無い look.json も読めるよう、既定値を持たせる。
+    pub personal: bool = false
+    pub custom: u32 = 0x345465
     pub back: str = "solid"
 }
 
@@ -64,16 +66,17 @@ pub fn Face.id(f: Face) -> str { match f { .Gothic => "gothic", .Round => "round
 priv fn Face.name(f: Face) -> str { match f { .Gothic => "ゴシック", .Round => "丸ゴシック", .Mincho => "明朝", .System => "システム" } }
 
 pub fn Back.id(b: Back) -> str { match b { .Solid => "solid", .Mica => "mica", .Glass => "glass" } }
-priv fn Back.name(b: Back) -> str { match b { .Solid => "単色", .Mica => "Mica", .Glass => "すりガラス" } }
+priv fn Back.name(b: Back) -> str { match b { .Solid => "単色", .Mica => "Mica", .Glass => "Acrylic" } }
 /// 地に重ねるテーマの色の濃さ。後ろに白い窓（白テーマは黒い窓）が来ても、文字のコントラストが 4.5 を下回らない濃さ。
 pub fn Look.tint(l: Look) -> f32 {
-    match l.back { .Solid => 1.0, .Mica => 0.5, .Glass => if l.theme.palette().light { 0.82 } else { 0.75 } }
+    if l.personal && l.back != .Solid { return custom_tint(l.custom) }
+    match l.back { .Solid => 1.0, .Mica => 0.5, .Glass => if l.base().light { 0.82 } else { 0.75 } }
 }
 
 /// 画面に使う色。すりガラスは後ろに白い窓が来ると地が明るくなるため、控えめな色ほど読めなくなる。その分だけインクへ寄せる。
 pub fn Look.palette(l: Look) -> Palette {
-    let p = l.theme.palette()
-    if l.back != .Glass || p.light { return p }
+    let p = l.base()
+    if l.personal || l.back != .Glass || p.light { return p }
     Palette { quiet: toward(p.quiet, p.ink), faded: toward(p.faded, p.ink), mark: toward(p.mark, p.ink), ..p }
 }
 
@@ -82,10 +85,10 @@ priv fn toward(c: u32, to: u32) -> u32 {
     for shift in [16u32, 8u32, 0u32] { out = out | (((((c >> shift) & 255) * 2 + ((to >> shift) & 255) * 3) / 5) << shift) }
     out
 }
-pub fn Look.sheet(l: Look) -> ui.Color { thin(l.theme.palette().ground, l.tint()) }
+pub fn Look.sheet(l: Look) -> ui.Color { thin(l.base().ground, l.tint()) }
 /// 地より一段上げる面。透ける地の上では、インクを薄く重ねる。
 pub fn Look.raise(l: Look) -> ui.Color {
-    let p = l.theme.palette()
+    let p = l.base()
     if l.back == .Solid { rgb(p.lift) } else { ui.Color.from_rgb(p.ink, if p.light { 0.05 } else { 0.008 }) }
 }
 
@@ -119,15 +122,16 @@ pub fn Face.files(f: Face) -> (str, str) {
 }
 
 pub fn Look.encode(l: Look) -> str {
-    let p = l.theme.palette()
+    let p = l.base()
     let (text, bold) = l.face.files()
-    std.json.encode(Saved { theme: l.theme.id(), font: l.face.id(), light: p.light, ground: p.ground, ink: p.ink, quiet: p.quiet, mark: p.mark, text, bold, back: l.back.id() })
+    std.json.encode(Saved { personal: l.personal, custom: l.custom, theme: l.theme.id(), font: l.face.id(), light: p.light, ground: p.ground, ink: p.ink, quiet: p.quiet, mark: p.mark, text, bold, back: l.back.id() })
 }
 
 /// 読めない、または知らない名前なら既定の見た目にする。
 pub fn Look.decode(raw: str) -> Look {
     let l = Look {}
     let s = std.json.decode<Saved>(raw) catch { _ => return l }
+    if s.custom <= 0xffffff { l.personal = s.personal; l.custom = s.custom }
     for t in THEMES { if t.id() == s.theme { l.theme = t } }
     for f in FACES { if f.id() == s.font { l.face = f } }
     for b in BACKS { if b.id() == s.back { l.back = b } }
@@ -167,8 +171,9 @@ priv fn draw_settings(m: Model, mut v: ui.View<Msg>) {
         heading(m, "themes", "テーマ", side, mut v)
         for t in THEMES {
             let p = t.palette()
-            choice(m, t.id(), t.name(), t == m.look.theme, text, p, rgb(p.ground), rgb(p.lift), .UseTheme(t), mut v)
+            choice(m, t.id(), t.name(), !m.look.personal && t == m.look.theme, text, p, rgb(p.ground), rgb(p.lift), .UseTheme(t), mut v)
         }
+        color_editor(m, side, mut v)
         if m.materials {
             heading(m, "backs", "背景", side, mut v)
             for b in BACKS { choice(m, b.id(), b.name(), b == m.look.back, text, here, ui.Color.clear(), m.look.raise(), .UseBack(b), mut v) }

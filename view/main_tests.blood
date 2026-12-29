@@ -117,3 +117,24 @@ test "the search field sits where search_id says" {
     w.input_with(mut m, .Focus { id: search_id() }, page, ignore)
     assert w.focused() == search_id()
 }
+
+test "custom RGB is staged, persists with Acrylic and survives preset switching" {
+    let m = Model.new(sokkicore.Book.new(), .Phone)
+    let _ = m.apply(.UseBack(.Glass), 0)
+    let _ = m.apply(.Customize, 0)
+    let _ = m.apply(.Channel(16, 0.0), 0)
+    let _ = m.apply(.Channel(8, 132.0), 0)
+    let _ = m.apply(.Channel(0, 255.0), 0)
+    assert !m.look.personal && m.draft_color == 0x0084ff
+    assert m.apply(.SaveColor, 0).look
+    let l = Look.decode(m.look.encode())
+    assert l.base().ground == 0x0084ff && l.back == .Glass
+    let _ = m.apply(.UseTheme(.Paper), 0)
+    assert !m.look.personal && Look.decode(m.look.encode()).custom == 0x0084ff
+    for c in [0u32, 0xffffffu32, 0x757575u32, 0x767676u32, 0xff0000u32, 0x00ff00u32, 0x0000ffu32] {
+        let p = Look { personal: true, custom: c }.base()
+        for fg in [p.ink, p.quiet, p.mark] {
+            assert contrast(fg, c) >= 4.5 && contrast(fg, p.lift) >= 4.5
+        }
+    }
+}

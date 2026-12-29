@@ -11,7 +11,7 @@ pub enum Msg {
     ShowList, HideList, Search(str), Pick(sokkicore.Filter), More
     Toggle(str), Restore(str), Remove(str), Open(str), Undo
     Settings, UseTheme(Theme), UseFace(Face), UseBack(Back)
-    Tick, Poll
+    Customize, Channel(u32, f32), SaveColor, Tick, Poll
 }
 
 pub struct Model {
@@ -22,6 +22,8 @@ pub struct Model {
     pub limit: u64 = 100
     pub look: Look = Look {}
     /// 一覧の代わりに設定を出している。
+    pub draft_color: u32 = 0x345465
+    pub editing_color: bool = false
     pub settings: bool = false
     /// 背景の材質を選べる端末か。
     pub materials: bool = false
@@ -62,8 +64,19 @@ pub fn Model.apply(mut m: Model, move msg: Msg, now: i64) -> Effect {
     match move msg {
         .Search(t) => { m.query = move t; m.limit = PAGE }
         .Pick(f) => { m.filter = f; m.settings = false; m.tidy() }
-        .Settings => { m.settings = true; m.tidy() }
-        .UseTheme(t) => { m.look.theme = t; return Effect { look: true } }
+        .Settings => { m.editing_color = false; m.settings = true; m.tidy() }
+        .Customize => { m.draft_color = m.look.custom; m.editing_color = !m.editing_color }
+        .Channel(shift, value) => {
+            let n = (value + 0.5).to_u32()
+            if n <= 255 && shift <= 16 { m.draft_color = (m.draft_color & (0xffffff ^ (255u32 << shift))) | (n << shift) }
+        }
+        .SaveColor => {
+            m.look.custom = m.draft_color
+            m.look.personal = true
+            m.editing_color = false
+            return Effect { look: true }
+        }
+        .UseTheme(t) => { m.editing_color = false; m.look.personal = false; m.look.theme = t; return Effect { look: true } }
         .UseBack(b) => { m.look.back = b; return Effect { look: true } }
         .UseFace(f) => { m.look.face = f; return Effect { look: true } }
         .More => m.limit += PAGE

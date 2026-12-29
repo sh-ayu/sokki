@@ -200,7 +200,7 @@ priv fn update(mut s: State, move msg: sokkiview.Msg, mut cmds: ui.Cmds<sokkivie
 
 /// 窓の枠とタイトルバーの色を合わせる。
 priv fn paint(l: sokkiview.Look) needs { Win } {
-    let p = l.theme.palette()
+    let p = l.base()
     // DWMSBT_MAINWINDOW（Mica）は 2、DWMSBT_TRANSIENTWINDOW（すりガラス）は 3。
     Win.colors(p.ground, p.ink, match l.back { .Solid => 0, .Mica => 2, .Glass => 3 })
 }
@@ -218,7 +218,7 @@ priv fn draw(id: Pane, s: State, mut v: ui.View<sokkiview.Msg>) {
 }
 
 priv fn shell(s: State, mut sh: ui.app.Shell<Pane, sokkiview.Msg>) {
-    let theme: ui.tokens.Theme = if s.list.look.theme.palette().light { .Light } else { .Dark }
+    let theme: ui.tokens.Theme = if s.list.look.base().light { .Light } else { .Dark }
     let size = ui.app.Size.new(640.0, if s.notice.is_empty() { 66.0 } else { 90.0 })
     sh.window_with(.Capture, CAPTURE_TITLE, ui.app.WindowSpec {
         kind: .FloatingPanel { size, focus: .Activating, close: .Hide, visible: s.capture_open }
