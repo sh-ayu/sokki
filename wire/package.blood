@@ -1,0 +1,8 @@
+/// Cloudflare Worker に載せる Wasm。
+Package {
+    name: "sokkiwire"
+    caps: []
+    test_caps: []
+    deps: [Dep { name: "sokkicore" }]
+    ffi: Ffi { symbols: ["sokki_*"] }
+}

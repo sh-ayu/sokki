@@ -1,0 +1,20 @@
+/// Windows 常駐アプリ。
+Package {
+    name: "sokkidesk"
+    entry: "sokkidesk.main"
+    deps: [
+        Dep { name: "sokkicore" }
+        Dep { name: "sokkiview", allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["sokki_win_*"]
+        windows: Link {
+            c_sources: ["sokki_win.c"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DUNICODE", "-D_UNICODE", "-Wall", "-Wextra"]
+            libs: ["winhttp", "advapi32", "shell32", "user32", "dwmapi"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+}

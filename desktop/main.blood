@@ -1,0 +1,325 @@
+/// 入力欄と一覧。ホットキーで開き、Enter でログへ書いて閉じる。
+namespace sokkidesk
+
+const CAPTURE_TITLE: str = "sokki 入力"
+const LIST_TITLE: str = "sokki"
+const HOT_CAPTURE: u32 = 1
+const HOT_LIST: u32 = 2
+extern service Win {
+    fn app_dir(mut out: [u8]) -> u64 = "sokki_win_app_dir"
+    fn single_instance() -> i32 = "sokki_win_single_instance"
+    fn open_url(url: [u8]) -> i32 = "sokki_win_open_url"
+    fn place(title: [u8]) -> i32 = "sokki_win_place"
+    fn activate(title: [u8]) -> i32 = "sokki_win_activate"
+    fn remember_focus() = "sokki_win_remember_focus"
+    fn restore_focus() = "sokki_win_restore_focus"
+    fn materials() -> i32 = "sokki_win_materials"
+    fn colors(ground: u32, ink: u32, backdrop: u32) = "sokki_win_colors"
+    fn post(url: [u8], body: [u8]) -> i32 = "sokki_win_post"
+    fn post_done() -> i32 = "sokki_win_post_done"
+    fn post_status() -> u32 = "sokki_win_post_status"
+    fn post_len() -> u64 = "sokki_win_post_len"
+    fn post_take(mut out: [u8]) = "sokki_win_post_take"
+}
+
+@derive(Copy, Eq)
+pub enum Pane { Capture, List }
+
+/// 仮想キーコードと修飾キー。config.json で変更できる。
+@derive(std.Json)
+pub struct Hotkey { pub key: u32, pub ctrl: bool, pub alt: bool, pub shift: bool, pub win: bool }
+
+@derive(std.Json)
+pub struct Config {
+    pub url: str
+    pub capture: sokkidesk.Hotkey
+    pub list: sokkidesk.Hotkey
+}
+
+pub struct State {
+    list: sokkiview.Model
+    dir: str
+    config: sokkidesk.Config
+    draft: str = ""
+    capture_open: bool = false
+    had_focus: bool = false
+    /// 表示したら前面に出す画面。成功するまで数回だけ試す。
+    front: Option<Pane> = .None
+    front_tries: u32 = 0
+    list_open: bool = false
+    sending: Option<sokkicore.Push> = .None
+    notice: str = ""
+    /// 登録し終えた書体。使うものと、設定を開いたときの見本だけを読み込む。
+    loaded: Vec<sokkiview.Face> = []
+}
+
+priv fn default_config() -> sokkidesk.Config {
+    sokkidesk.Config {
+        url: ""
+        capture: sokkidesk.Hotkey { key: 0x4e, ctrl: false, alt: true, shift: false, win: false }
+        list: sokkidesk.Hotkey { key: 0x4e, ctrl: false, alt: true, shift: true, win: false }
+    }
+}
+
+priv fn append(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if text.is_empty() { return }
+    // 前の書き込みが行の途中で切れていても混ざらないよう、必ず改行から始める。空行は読み飛ばされる。
+    let data = "\n$text"
+    let fd = std.sys.Fs.open(path, .Append)?
+    let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str(data))
+    let synced = try std.sys.Fs.sync(fd, .Stable)
+    std.sys.Fs.close(move fd)?
+    wrote?
+    synced?
+}
+
+/// 書き込めなかったときは画面に出し、下書きを消さない。
+priv fn persist(mut s: State, text: str) -> bool needs { std.sys.Fs } {
+    append("${s.dir}/log.jsonl", text) catch { _ => {
+        s.notice = "保存できませんでした。ディスクの空きを確認してください"
+        return false
+    } }
+    true
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000 }
+
+/// 一覧の日時表示の基準を今に合わせる。
+priv fn clock(mut s: State) needs { std.sys.Clock } {
+    s.list.now = now_ms()
+    s.list.zone = (std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0) * 1000
+}
+
+priv fn new_id() -> Option<str> needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(16) catch { _ => return .None }
+    let hex = "0123456789abcdef"
+    let out = ""
+    for b in raw {
+        out.push(hex[(b >> 4).to_u64()..(b >> 4).to_u64() + 1])
+        out.push(hex[(b & 15).to_u64()..(b & 15).to_u64() + 1])
+    }
+    .Some(move out)
+}
+
+priv fn start_sync(mut s: State) needs { Win } {
+    if s.config.url.is_empty() || s.sending is .Some(_) { return }
+    let push = s.list.book.pending()
+    if Win.post(std.bytes.of_str("${s.config.url}/sync"), std.bytes.of_str(std.json.encode(push))) == 1 {
+        s.sending = .Some(move push)
+    }
+}
+
+priv fn finish_sync(mut s: State) needs { Win, std.sys.Fs } {
+    if Win.post_done() == 0 { return }
+    let status = Win.post_status()
+    let raw = Vec.filled<u8>(Win.post_len(), 0)
+    Win.post_take(mut raw)
+    let taken = std.mem.replace(mut s.sending, .None)
+    let .Some(sent) = move taken else { return }
+    if status != 200 {
+        // 0 は通信できなかったとき。それ以外はつながったが断られている。
+        s.list.offline = status == 0
+        if status != 0 && status != 401 { s.list.problem = "サーバーが受け付けません（$status）。書いたものはこの端末にあります" }
+        if status == 401 { s.list.problem = "同期の認証に失敗。setup.ps1 をもう一度実行してください" }
+        return
+    }
+    let text = std.text.from_utf8(raw) catch { _ => { s.list.offline = true; return } }
+    let pull = std.json.decode<sokkicore.Pull>(text) catch { _ => { s.list.offline = true; return } }
+    s.list.offline = false
+    s.list.problem = ""
+    let log = s.list.book.settle(sent, pull)
+    if persist(mut s, log) && (pull.more || (sent.items.len() > 0 && s.list.book.dirty_count() > 0)) { start_sync(mut s) }
+}
+
+priv fn update(mut s: State, move msg: sokkiview.Msg, mut cmds: ui.Cmds<sokkiview.Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Win } {
+    match move msg {
+        .ShowCapture => {
+            if s.capture_open { cmds.send(.HideCapture); return }
+            Win.remember_focus()
+            let _ = Win.place(std.bytes.of_str(CAPTURE_TITLE))
+            s.notice = ""
+            s.capture_open = true
+            s.had_focus = false
+            s.front = .Some(.Capture)
+            s.front_tries = 0
+            cmds.focus(ui.key("capture").child("text"))
+        }
+        .HideCapture => {
+            s.capture_open = false
+            Win.restore_focus()
+        }
+        // 別のウィンドウへ移ったら閉じる。下書きは残し、次に開いたとき続きから書ける。
+        .Focus(on) => {
+            if on { s.had_focus = true }
+            else if s.had_focus { s.capture_open = false; s.had_focus = false }
+        }
+        .Typed(t) => s.draft = move t
+        .Submit => {
+            let .Some(id) = new_id() else { s.notice = "保存できませんでした"; return }
+            if sokkicore.draft(id, s.draft, now_ms()) is .Some(item) {
+                if !persist(mut s, sokkicore.line(item, true)) { return }
+                let _ = s.list.book.put(item, true)
+                clock(mut s)
+                s.draft = ""
+                start_sync(mut s)
+            } else if !s.draft.trim().is_empty() {
+                s.notice = "長すぎて保存できません"
+                return
+            }
+            cmds.send(.HideCapture)
+        }
+        .ShowList => {
+            s.list_open = true
+            s.list.settings = false
+            s.list.tidy()
+            clock(mut s)
+            start_sync(mut s)
+            s.front = .Some(.List)
+            s.front_tries = 0
+        }
+        .HideList => { s.list_open = false; s.list.removed = .None }
+        .Tick => { clock(mut s); start_sync(mut s) }
+        .Poll => finish_sync(mut s)
+        rest => {
+            let e = s.list.apply(move rest, now_ms())
+            if !e.log.is_empty() {
+                if persist(mut s, e.log) { start_sync(mut s) } else {
+                    // 書けなかった操作は無かったことにし、ファイルの内容へ戻す。
+                    s.list.problem = s.notice.clone()
+                    s.list.book = sokkicore.Book.replay(std.sys.Fs.read("${s.dir}/log.jsonl") catch { _ => return })
+                }
+            }
+            if e.look {
+                paint(s.list.look)
+                std.sys.write_text("${s.dir}/look.json", s.list.look.encode()) catch { _ => s.list.problem = "設定を保存できませんでした" }
+            }
+            if !e.open.is_empty() { let _ = Win.open_url(std.bytes.of_str(e.open)) }
+        }
+    }
+}
+
+/// 窓の枠とタイトルバーの色を合わせる。
+priv fn paint(l: sokkiview.Look) needs { Win } {
+    let p = l.theme.palette()
+    // DWMSBT_MAINWINDOW（Mica）は 2、DWMSBT_TRANSIENTWINDOW（すりガラス）は 3。
+    Win.colors(p.ground, p.ink, match l.back { .Solid => 0, .Mica => 2, .Glass => 3 })
+}
+
+priv fn draw(id: Pane, s: State, mut v: ui.View<sokkiview.Msg>) {
+    match id {
+        .Capture => sokkiview.draw_capture(s.list.look, s.draft, s.notice, mut v)
+        .List => {
+            sokkiview.draw_list(s.list, mut v) { mut v => sokkiview.desktop_search(s.list, mut v) }
+            v.key(.Escape, ui.Mods {}, .HideList)
+        }
+    }
+    v.key(.Hotkey { id: HOT_CAPTURE }, ui.Mods {}, .ShowCapture)
+    v.key(.Hotkey { id: HOT_LIST }, ui.Mods {}, .ShowList)
+}
+
+priv fn shell(s: State, mut sh: ui.app.Shell<Pane, sokkiview.Msg>) {
+    let theme: ui.tokens.Theme = if s.list.look.theme.palette().light { .Light } else { .Dark }
+    let size = ui.app.Size.new(640.0, if s.notice.is_empty() { 66.0 } else { 90.0 })
+    sh.window_with(.Capture, CAPTURE_TITLE, ui.app.WindowSpec {
+        kind: .FloatingPanel { size, focus: .Activating, close: .Hide, visible: s.capture_open }
+        theme
+        motion: .Instant
+    })
+    sh.on_close(.HideCapture)
+    sh.on_change() { i => .Focus(i.focused) }
+    if s.list_open {
+        sh.window_with(.List, LIST_TITLE, ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size.new(560.0, 720.0), min: .Some(ui.app.Size.new(380.0, 320.0)) }
+            theme
+            capacity: 4096
+        })
+        sh.on_close(.HideList)
+    }
+    sh.every("sync", std.time.millis(60000), .Tick)
+    if s.sending is .Some(_) { sh.every("poll", std.time.millis(100), .Poll) }
+}
+
+priv fn bind(handle: u64, id: u32, k: Hotkey) -> bool needs { ui.WindowHost } {
+    let mods = ui.Mods { cmd: k.ctrl, shift: k.shift, opt: k.alt, ctrl: k.win }
+    ui.WindowHost.register_hotkey(handle, id.to_u64(), k.key.to_u64(), ui.engine.mac_mod_bits(mods).to_u64()) == 1
+}
+
+priv fn fonts() -> Option<str> needs { Win } {
+    let buf = Vec.filled<u8>(1024, 0)
+    let n = Win.app_dir(mut buf)
+    if n == 0 || n > 1000 { return .None }
+    let dir = std.text.from_utf8_slice(buf[0..n]) catch { _ => return .None }
+    .Some("$dir/fonts")
+}
+
+priv fn load() -> State needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let base = std.sys.Env.var("SOKKI_HOME") ?? "${std.sys.Env.var("LOCALAPPDATA") ?? "."}/sokki"
+    std.sys.Fs.make_dir_all(base)?
+    let path = "$base/config.json"
+    let config = default_config()
+    if std.sys.Fs.exists(path)? {
+        let raw = std.sys.Fs.read_text(path) catch { _ => "" }
+        config = std.json.decode<Config>(raw) catch { _ => default_config() }
+    } else {
+        std.sys.write_text(path, std.json.encode(config))?
+    }
+    let log = "$base/log.jsonl"
+    let raw: Vec<u8> = []
+    if std.sys.Fs.exists(log)? { raw = std.sys.Fs.read(log)? }
+    let list = sokkiview.Model.new(sokkicore.Book.replay(raw), .Desktop)
+    list.paired = !config.url.is_empty()
+    list.look = sokkiview.Look.decode(std.sys.Fs.read_text("$base/look.json") catch { _ => "" })
+    State { list: move list, dir: base, config: move config }
+}
+
+/// 書体が見つからなければ OS の書体で表示する。
+priv fn load_fonts(mut s: State, mut r: ui.app.Runner<Pane, sokkiview.Msg>, dir: str) needs { ui.WindowHost } {
+    for f in sokkiview.FACES {
+        let (text, bold) = f.files()
+        if text.is_empty() || s.loaded.contains(f) || !(s.list.settings || f == s.list.look.face) { continue }
+        r.font(f.text(), "$dir/$text")
+        r.font(f.bold(), "$dir/$bold")
+        s.loaded.push(f)
+        r.wake_now()
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, Win } {
+        if Win.single_instance() == 0 { return 0 }
+        let s = load() catch { _ => return 3 }
+        let r = ui.app.Runner.open<Pane, sokkiview.Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let dir = fonts() ?? "fonts"
+        load_fonts(mut s, mut r, dir)
+        s.list.materials = Win.materials() == 1
+        if !s.list.materials { s.list.look.back = .Solid }
+        paint(s.list.look)
+        let bound = false
+        loop {
+            let alive = r.next(mut s, shell, draw) { s, move m, c => update(mut s, move m, mut c) }
+            if !alive { break }
+            load_fonts(mut s, mut r, dir)
+            if s.front is .Some(pane) {
+                let title = if pane == .Capture { CAPTURE_TITLE } else { LIST_TITLE }
+                s.front_tries += 1
+                if Win.activate(std.bytes.of_str(title)) == 1 || s.front_tries > 50 { s.front = .None }
+                else { std.sys.Clock.sleep(std.time.millis(2)) }
+                r.wake_now()
+            }
+            if !bound && r.is_open(.Capture) {
+                bound = true
+                let h = r.window_handle(.Capture)
+                let a = bind(h, HOT_CAPTURE, s.config.capture)
+                let b = bind(h, HOT_LIST, s.config.list)
+                if !a || !b {
+                    s.list.problem = "ホットキーが他のアプリと重複（config.json で変更）"
+                    s.list_open = true
+                    r.wake_now()
+                }
+            }
+        }
+        0
+    }
+}

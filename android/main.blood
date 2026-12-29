@@ -1,0 +1,228 @@
+/// Android の一覧（BloodView）と、Java から呼ぶログ処理。
+/// ログファイルが唯一の状態。入力、共有、同期、一覧はどれも追記だけを行い、一覧は合図で読み直す。
+namespace sokkidroid
+
+/// 画面に戻ったとき。それ以外の合図はデータだけを読み直す。
+const RESUMED: i32 = 1
+
+extern service Bridge { fn register(vm: u64) -> i32 = "blood_android_register_view"; }
+extern service Java {
+    fn register(vm: u64) -> i32 = "sokki_java_register"
+    fn open_url(url: [u8]) = "sokki_java_open_url"
+    fn changed() = "sokki_java_changed"
+    fn look() = "sokki_java_look"
+}
+
+struct Screen {
+    model: sokkiview.Model
+    search: ui.android.Editor
+    /// 操作が出したメッセージ。ファイルに触れるため、画面の処理を抜けてから実行する。
+    out: Vec<sokkiview.Msg> = []
+}
+
+struct App {
+    surface: ui.android.Surface<sokkiview.Msg>
+    screen: Screen
+    dir: str = ""
+    dressed: bool = false
+    typing: bool = false
+}
+
+@export("JNI_OnLoad")
+pub fn load(vm: u64, reserved: u64) -> i32 needs { Bridge, Java } {
+    let _ = reserved
+    if Java.register(vm) == 0 { return -1 }
+    Bridge.register(vm)
+}
+
+@export("blood_android_open")
+pub fn open(_state: [u8]) -> u64 {
+    std.hot.box_new(App {
+        surface: ui.android.Surface.new<sokkiview.Msg>(4096, .Dark)
+        screen: Screen {
+            model: sokkiview.Model.new(sokkicore.Book.new(), .Phone)
+            search: ui.android.Editor { placeholder: "検索", size: 15.0, height: 44.0 }
+        }
+    })
+}
+
+@export("blood_android_close")
+pub fn close(handle: u64) -> bool { std.hot.try_box_drop<App>(handle) }
+
+/// 状態はすべてログにあるため、保存する画面状態はない。
+@export("blood_android_snapshot")
+pub fn snapshot(_handle: u64, mut _out: [u8]) -> u64 { 0 }
+
+@export("blood_android_reader")
+pub fn reader(handle: u64, mut out: [u8]) -> u64 {
+    let bytes = std.hot.with_box<App, Vec<u8>>(handle) { a => a.surface.project_reader([]) }
+    give(bytes, mut out)
+}
+
+
+@export("blood_android_editor")
+pub fn editor(handle: u64, mut out: [u8]) -> u64 {
+    let bytes = std.hot.with_box<App, Vec<u8>>(handle) { a =>
+        let none: Vec<u8> = []
+        let n = a.screen.search.write(a.surface, sokkiview.search_id(), mut none)
+        let full = Vec.filled(n, 0u8)
+        let _ = a.screen.search.write(a.surface, sokkiview.search_id(), mut full)
+        full
+    }
+    give(bytes, mut out)
+}
+
+/// 必要な長さを返し、入りきるときだけ書く。
+priv fn give(bytes: [u8], mut out: [u8]) -> u64 {
+    if out.len() >= bytes.len() { for i in 0..bytes.len() { out[i] = bytes[i] } }
+    bytes.len()
+}
+
+priv fn reload(mut a: App) needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read("${a.dir}/log.jsonl") catch { _ => [] }
+    a.screen.model.book = sokkicore.Book.replay(raw)
+}
+
+/// 前の書き込みが途中で切れていても混ざらないよう、必ず改行から始める。空行は読み飛ばされる。
+priv fn append(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str("\n$text"))
+    let synced = try std.sys.Fs.sync(fd, .Stable)
+    std.sys.Fs.close(move fd)?
+    wrote?
+    synced?
+}
+
+/// OS の入力欄は、案内文も本文も自分の色と書体で描く。
+priv fn dress(mut a: App) {
+    let l = a.screen.model.look
+    let p = l.theme.palette()
+    a.screen.search.face = l.face.text()
+    a.screen.search.rgb = if a.screen.search.value.is_empty() { p.quiet } else { p.ink }
+    a.screen.search.hint_rgb = p.quiet
+    a.screen.search.caret_rgb = .Some(p.mark)
+    a.surface.inner.shell.core.theme = if p.light { .Light } else { .Dark }
+}
+
+priv fn act(mut a: App, move msg: sokkiview.Msg) needs { std.sys.Fs, std.sys.Clock, Java } {
+    let e = a.screen.model.apply(move msg, std.sys.Clock.wall().ns / 1000000)
+    if !e.log.is_empty() {
+        let saved = try append("${a.dir}/log.jsonl", e.log)
+        if saved is .Err(_) {
+            a.screen.model.problem = "保存できませんでした"
+            reload(mut a)
+        } else {
+            a.screen.model.problem = ""
+            Java.changed()
+        }
+    }
+    if e.look {
+        std.sys.write_text("${a.dir}/look.json", a.screen.model.look.encode()) catch { _ => a.screen.model.problem = "設定を保存できませんでした" }
+        Java.look()
+    }
+    if !e.open.is_empty() { Java.open_url(std.bytes.of_str(e.open)) }
+}
+
+priv fn draw(s: Screen, mut v: ui.View<sokkiview.Msg>) {
+    sokkiview.draw_list(s.model, mut v) { mut v => s.search.declare(mut v, "search", "検索", sokkiview.search_style(s.model.look, !s.search.value.is_empty())) }
+}
+
+priv fn on(mut s: Screen, move msg: sokkiview.Msg, move cmds: ui.Cmds<sokkiview.Msg>) -> ui.Cmds<sokkiview.Msg> {
+    s.out.push(move msg)
+    move cmds
+}
+
+impl ui.App<sokkiview.Msg> for Screen {
+    fn draw(s: Screen, mut v: ui.View<sokkiview.Msg>) { draw(s, mut v) }
+    fn on(mut s: Screen, msg: sokkiview.Msg, mut _cmds: ui.Cmds<sokkiview.Msg>) { s.out.push(msg.clone()) }
+}
+
+@export("blood_android_event")
+pub fn event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, now: u64, _still: bool, text: [u8]) -> u32 {
+    let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now }
+    provide { std.sys.Host, ui.WindowHost, Java } {
+        std.hot.with_box_mut<App, u32>(handle) { mut app => take(mut app, handle, ev, text) }
+    }
+}
+
+priv fn take(mut a: App, handle: u64, ev: ui.engine.HostEvent, text: [u8]) -> u32 needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, Java } {
+    if !a.dressed {
+        a.dressed = true
+        // 登録だけで、読み込みは最初に使うとき。
+        for f in sokkiview.FACES {
+            let (text, bold) = f.files()
+            if text.is_empty() { continue }
+            let _ = ui.android.font(handle, f.text(), "fonts/$text", 0, false)
+            let _ = ui.android.font(handle, f.bold(), "fonts/$bold", 0, false)
+        }
+    }
+    match ev.kind {
+        ui.android.EV_EDGES => if ui.android.Edges.decode(text) is .Some(e) {
+            let i = e.combined()
+            a.screen.model.insets = ui.Insets { left: i.left, top: i.top, right: i.right, bottom: i.bottom }
+        }
+        ui.android.EV_EXTERNAL => {
+            // 同期設定済み(1)、直近の同期(1、0: 成功 1: 失敗 2: 認証エラー 3: サーバーが拒否)、UTC からのずれを分で(i32)、残りは保存先。
+            if text.len() > 6 {
+                a.dir = std.text.from_utf8_slice(text[6..]) ?? ""
+                a.screen.model.zone = std.bytes.load_i32_le(text, 2).to_i64() * 60000
+            }
+            a.screen.model.now = std.sys.Clock.wall().ns / 1000000
+            if ev.a == RESUMED { a.screen.model.tidy() }
+            if text.len() >= 2 { a.screen.model.paired = text[0] == 1; a.screen.model.offline = text[1] == 1
+                a.screen.model.problem = match text[1] {
+                    2 => "同期の認証に失敗。QR でつなぎ直してください"
+                    3 => "サーバーが受け付けません。書いたものはこの端末にあります"
+                    _ => ""
+                } }
+            if !a.dir.is_empty() {
+                reload(mut a)
+                if ev.a == RESUMED { a.screen.model.look = sokkiview.Look.decode(std.sys.Fs.read_text("${a.dir}/look.json") catch { _ => "" }) }
+            }
+        }
+        ui.android.EV_EDIT | ui.android.EV_EDITOR_HEIGHT => {
+            if a.screen.search.receive(sokkiview.search_id(), ev, text) { act(mut a, .Search(a.screen.search.value.clone())) }
+        }
+        ui.android.EV_SUBMIT => a.surface.inner.window.input_with(mut a.screen, .Focus { id: ui.Id.none() }, draw, on)
+        ui.android.EV_ACCESS => { let _ = a.surface.reader_enabled(ev) }
+        ui.android.EV_ACCESS_ACTION => { let _ = a.surface.scroll_page(ev) }
+        ui.android.EV_IME | ui.android.EV_TEXT_SCALE | ui.android.EV_PINCH | ui.android.EV_BACK => {}
+        _ => {
+            ui.android.route_with(mut a.surface.inner.window, mut a.screen, ev, draw, on)
+        }
+    }
+    for m in move std.mem.take(mut a.screen.out) { act(mut a, move m) }
+    dress(mut a)
+    if ev.kind == ui.engine.EV_TICK {
+        a.surface.step(a.screen, handle)
+        a.typing = a.surface.overlay(sokkiview.search_id())
+        a.surface.show(handle)
+    } else { a.surface.inner.window.invalidate() }
+    a.surface.requests(if a.typing { 1 } else { 0 }, false)
+}
+
+// --- Java から呼ぶ純粋な変換。状態は持たない。
+
+@export("sokki_line")
+pub fn line(id: [u8], text: [u8], now: i64, mut out: [u8]) -> u64 {
+    let i = std.text.from_utf8_slice(id) catch { _ => return 0 }
+    let t = std.text.from_utf8_slice(text) catch { _ => return 0 }
+    let b = sokkicore.Book.new()
+    if b.capture(i, t, now) is .Some(item) { give(std.bytes.of_str(sokkicore.line(item, true)), mut out) } else { 0 }
+}
+
+@export("sokki_push")
+pub fn push(log: [u8], mut out: [u8]) -> u64 {
+    give(std.bytes.of_str(std.json.encode(sokkicore.Book.replay(log).pending())), mut out)
+}
+
+/// ログへ足す行。先頭の1バイトは続きがあれば '1'。応答が壊れていれば 0。
+@export("sokki_settle")
+pub fn settle(log: [u8], sent: [u8], reply: [u8], mut out: [u8]) -> u64 {
+    let s = std.json.decode<sokkicore.Push>(std.text.from_utf8_slice(sent) catch { _ => return 0 }) catch { _ => return 0 }
+    let r = std.json.decode<sokkicore.Pull>(std.text.from_utf8_slice(reply) catch { _ => return 0 }) catch { _ => return 0 }
+    let b = sokkicore.Book.replay(log)
+    let lines = b.settle(s, r)
+    let more = r.more || (s.items.len() > 0 && b.dirty_count() > 0)
+    give(std.bytes.of_str("${if more { "1" } else { "0" }}$lines"), mut out)
+}

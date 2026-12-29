@@ -1,0 +1,119 @@
+namespace sokkiview
+
+const HOUR: i64 = 3600000
+
+test "times read as today, yesterday, month and year" {
+    // 2026-12-25 00:30 JST
+    let now: i64 = 1798126200000
+    let jst = 9 * HOUR
+    assert when(now, now, jst) == "0:30"
+    assert when(now - HOUR, now, jst) == "昨日"
+    assert when(now - 48 * HOUR, now, jst) == "12/23"
+    assert when(now - 400 * 24 * HOUR, now, jst) == "2025/11/20"
+}
+
+test "links shrink to something readable" {
+    let (w, l) = split("見る https://www.youtube.com/watch?v=abc あとで")
+    assert l == "youtube.com/watch?v=abc"
+    assert w.starts_with("見る") && w.ends_with("あとで")
+    let (none, only) = split("https://github.com/anomalyco/blood/")
+    assert none.is_empty() && only == "github.com/anomalyco/blood"
+}
+
+test "short words are larger than long ones" {
+    assert size_of("root化") > size_of("駄菓子屋をVRで再現したら楽しそう")
+    assert size_of("一行目\n二行目") == 15.0
+}
+
+test "a finished item stays struck until the tab changes" {
+    let m = Model.new(sokkicore.Book.new(), .Phone)
+    let _ = m.book.capture("aaaaaaaa", "牛乳", 1)
+    assert !m.apply(.Toggle("aaaaaaaa"), 2).log.is_empty()
+    assert m.book.view(m.filter, m.query, m.struck).len() == 1
+    let _ = m.apply(.Pick(.Links), 3)
+    let _ = m.apply(.Pick(.Open), 4)
+    assert m.book.view(m.filter, m.query, m.struck).len() == 0
+}
+
+test "a removed item can be brought back" {
+    let m = Model.new(sokkicore.Book.new(), .Desktop)
+    let _ = m.book.capture("aaaaaaaa", "牛乳", 1)
+    let _ = m.apply(.Remove("aaaaaaaa"), 2)
+    assert m.book.view(.Open, "", []).len() == 0
+    let _ = m.apply(.Undo, 3)
+    assert m.book.view(.Open, "", []).len() == 1
+}
+
+priv fn search(mut v: ui.View<Msg>) { v.field("search", "検索", "", ui.FieldSpec {}) { move t => .Search(move t) } }
+priv fn page(m: Model, mut v: ui.View<Msg>) { draw_list(m, mut v, search) }
+priv fn ignore(mut _m: Model, move _msg: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> { move c }
+
+priv fn luminance(c: u32) -> f64 {
+    let sum = 0.0f64
+    for (shift, weight) in [(16u32, 0.2126f64), (8u32, 0.7152f64), (0u32, 0.0722f64)] {
+        let x = ((c >> shift) & 255).to_f64() / 255.0
+        sum += weight * (if x <= 0.03928 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) })
+    }
+    sum
+}
+priv fn contrast(a: u32, b: u32) -> f64 {
+    let (x, y) = (luminance(a), luminance(b))
+    if x > y { (x + 0.05) / (y + 0.05) } else { (y + 0.05) / (x + 0.05) }
+}
+
+test "every theme stays readable" {
+    for t in THEMES {
+        let p = t.palette()
+        for c in [p.ink, p.quiet, p.faded, p.mark] {
+            assert contrast(c, p.ground) >= 4.5
+            assert contrast(c, p.lift) >= 4.5
+        }
+    }
+}
+
+/// 実機で測った、すりガラスの素材の色: 後ろが真っ白で 146、白テーマの後ろが真っ黒で 135。
+test "frosted glass stays readable over the worst window behind it" {
+    for t in THEMES {
+        let l = Look { theme: t, back: .Glass }
+        let p = l.palette()
+        let behind: f32 = if p.light { 135.0 } else { 146.0 }
+        let bg: u32 = 0
+        for shift in [16u32, 8u32, 0u32] { bg = bg | ((((p.ground >> shift) & 255).to_f32() * l.tint() + behind * (1.0 - l.tint())).to_u32() << shift) }
+        for c in [p.ink, p.quiet, p.faded, p.mark] { assert contrast(c, bg) >= 4.5 }
+    }
+}
+
+test "the look survives a round trip, and nonsense falls back to the default" {
+    for t in THEMES { for f in FACES {
+        for b in BACKS {
+            let l = Look.decode(Look { theme: t, face: f, back: b }.encode())
+            assert l.theme == t && l.face == f && l.back == b
+        }
+    } }
+    // 背景の項目が無かった頃のファイル。
+    let old = Look.decode(Look { theme: .Navy, face: .Round }.encode().replace(",\"back\":\"solid\"", ""))
+    assert old.theme == .Navy && old.face == .Round && old.back == .Solid
+    for raw in ["", "{", "{\"theme\":\"sumi\"}"] {
+        let l = Look.decode(raw)
+        assert l.theme == .Green && l.face == .Gothic
+    }
+}
+
+test "settings open over the list, and a tab closes them" {
+    let m = Model.new(sokkicore.Book.new(), .Desktop)
+    let _ = m.apply(.Settings, 1)
+    assert m.settings
+    assert m.apply(.UseTheme(.Paper), 2).look
+    assert m.settings && m.look.theme == .Paper
+    let _ = m.apply(.Pick(.Done), 3)
+    assert !m.settings && m.look.theme == .Paper
+}
+
+test "the search field sits where search_id says" {
+    let m = Model.new(sokkicore.Book.new(), .Desktop)
+    let w = ui.Scene.open<Msg>(256, 400.0, 600.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(m, mut sh, ui.OutlineText {}, page)
+    w.input_with(mut m, .Focus { id: search_id() }, page, ignore)
+    assert w.focused() == search_id()
+}

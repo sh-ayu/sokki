@@ -1,0 +1,180 @@
+/// 見た目の設定。色と書体の一覧と、設定画面、保存する形。
+namespace sokkiview
+
+@derive(Copy, Eq, Show)
+pub enum Theme { Green, Sumi, Navy, Wine, Paper }
+
+@derive(Copy, Eq, Show)
+pub enum Face { Gothic, Round, Mincho, System }
+
+/// 地の材質。`Mica` は壁紙の色が、`Glass` は後ろの窓がぼけて透ける。Windows 11 22H2 以降だけ。
+@derive(Copy, Eq, Show)
+pub enum Back { Solid, Mica, Glass }
+
+/// 1枚の紙と1色のインク。`mark` は「書く」「消す線」「押せる文字」だけに使う。
+/// `ground` と `lift` のどちらの上でも、文字のコントラストは 4.5 以上にする（テストで確認）。
+@derive(Copy)
+pub struct Palette {
+    pub ground: u32
+    pub lift: u32
+    pub ink: u32
+    pub quiet: u32
+    pub faded: u32
+    pub mark: u32
+    pub light: bool = false
+}
+
+@derive(Copy)
+pub struct Look { pub theme: Theme = .Green, pub face: Face = .Gothic, pub back: Back = .Solid }
+
+/// look.json の中身。Android の入力欄やウィジェットは Java が描くため、色と書体の実際の値も書いておく。
+@derive(std.Json)
+pub struct Saved {
+    pub theme: str
+    pub font: str
+    pub light: bool
+    pub ground: u32
+    pub ink: u32
+    pub quiet: u32
+    pub mark: u32
+    pub text: str
+    pub bold: str
+    /// 後から足した項目。無い look.json も読めるよう、既定値を持たせる。
+    pub back: str = "solid"
+}
+
+pub const THEMES: [Theme; 5] = [.Green, .Sumi, .Navy, .Wine, .Paper]
+pub const FACES: [Face; 4] = [.Gothic, .Round, .Mincho, .System]
+pub const BACKS: [Back; 3] = [.Solid, .Mica, .Glass]
+
+pub fn Theme.palette(t: Theme) -> Palette {
+    match t {
+        .Green => Palette { ground: 0x0f3a33, lift: 0x15453c, ink: 0xe3f1e8, quiet: 0x9cc3b5, faded: 0x8ab3a4, mark: 0xff8a5b }
+        .Sumi => Palette { ground: 0x191919, lift: 0x262626, ink: 0xececec, quiet: 0xb2b2b2, faded: 0x9a9a9a, mark: 0xff7a6b }
+        .Navy => Palette { ground: 0x152a4a, lift: 0x1e365a, ink: 0xe4ecf7, quiet: 0xa5b8d6, faded: 0x94a8c8, mark: 0xf5c04e }
+        .Wine => Palette { ground: 0x43202a, lift: 0x522b36, ink: 0xf7e8e6, quiet: 0xd8b4b5, faded: 0xc8a3a5, mark: 0xf3b562 }
+        .Paper => Palette { ground: 0xf4f4f0, lift: 0xe6e7e1, ink: 0x1c1f1d, quiet: 0x4c524f, faded: 0x5a605d, mark: 0xb0341a, light: true }
+    }
+}
+
+pub fn Theme.id(t: Theme) -> str { match t { .Green => "green", .Sumi => "sumi", .Navy => "navy", .Wine => "wine", .Paper => "paper" } }
+priv fn Theme.name(t: Theme) -> str { match t { .Green => "深緑", .Sumi => "墨", .Navy => "紺", .Wine => "小豆", .Paper => "白" } }
+
+pub fn Face.id(f: Face) -> str { match f { .Gothic => "gothic", .Round => "round", .Mincho => "mincho", .System => "system" } }
+priv fn Face.name(f: Face) -> str { match f { .Gothic => "ゴシック", .Round => "丸ゴシック", .Mincho => "明朝", .System => "システム" } }
+
+pub fn Back.id(b: Back) -> str { match b { .Solid => "solid", .Mica => "mica", .Glass => "glass" } }
+priv fn Back.name(b: Back) -> str { match b { .Solid => "単色", .Mica => "Mica", .Glass => "すりガラス" } }
+/// 地に重ねるテーマの色の濃さ。後ろに白い窓（白テーマは黒い窓）が来ても、文字のコントラストが 4.5 を下回らない濃さ。
+pub fn Look.tint(l: Look) -> f32 {
+    match l.back { .Solid => 1.0, .Mica => 0.5, .Glass => if l.theme.palette().light { 0.82 } else { 0.75 } }
+}
+
+/// 画面に使う色。すりガラスは後ろに白い窓が来ると地が明るくなるため、控えめな色ほど読めなくなる。その分だけインクへ寄せる。
+pub fn Look.palette(l: Look) -> Palette {
+    let p = l.theme.palette()
+    if l.back != .Glass || p.light { return p }
+    Palette { quiet: toward(p.quiet, p.ink), faded: toward(p.faded, p.ink), mark: toward(p.mark, p.ink), ..p }
+}
+
+priv fn toward(c: u32, to: u32) -> u32 {
+    let out: u32 = 0
+    for shift in [16u32, 8u32, 0u32] { out = out | (((((c >> shift) & 255) * 2 + ((to >> shift) & 255) * 3) / 5) << shift) }
+    out
+}
+pub fn Look.sheet(l: Look) -> ui.Color { thin(l.theme.palette().ground, l.tint()) }
+/// 地より一段上げる面。透ける地の上では、インクを薄く重ねる。
+pub fn Look.raise(l: Look) -> ui.Color {
+    let p = l.theme.palette()
+    if l.back == .Solid { rgb(p.lift) } else { ui.Color.from_rgb(p.ink, if p.light { 0.05 } else { 0.008 }) }
+}
+
+priv fn to_linear(x: f64) -> f64 { if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) } }
+priv fn to_srgb(x: f64) -> f64 { if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f64.pow(x, 1.0 / 2.4) - 0.055 } }
+
+/// 窓の中は線形、DWM は sRGB のまま重ねるため、そのまま薄めると白く飛ぶ。重ねた結果が `c` を `a` の濃さで塗った色になるよう直す。
+pub fn thin(c: u32, a: f32) -> ui.Color {
+    if a >= 1.0 { return rgb(c) }
+    let k = a.to_f64()
+    let out: u32 = 0
+    for shift in [16u32, 8u32, 0u32] {
+        let x = ((c >> shift) & 255).to_f64() / 255.0
+        out = out | ((to_srgb(to_linear(x * k) / k) * 255.0 + 0.5).to_u32() << shift)
+    }
+    ui.Color.from_rgb(out, a)
+}
+
+/// 登録する書体の番号。一度登録した番号は差し替えられない（Android）ので、書体ごとに分ける。
+pub fn Face.text(f: Face) -> u8 { match f { .Gothic => 16, .Round => 18, .Mincho => 20, .System => ui.FACE_REGULAR } }
+pub fn Face.bold(f: Face) -> u8 { match f { .Gothic => 17, .Round => 19, .Mincho => 21, .System => ui.FACE_BOLD } }
+
+/// 同梱ファイルの名前（本文、太字）。端末の書体は空。
+pub fn Face.files(f: Face) -> (str, str) {
+    match f {
+        .Gothic => ("GenInterfaceJP-Medium.ttf", "GenInterfaceJP-Bold.ttf")
+        .Round => ("ZenMaruGothic-Medium.ttf", "ZenMaruGothic-Bold.ttf")
+        .Mincho => ("ZenOldMincho-Medium.ttf", "ZenOldMincho-Bold.ttf")
+        .System => ("", "")
+    }
+}
+
+pub fn Look.encode(l: Look) -> str {
+    let p = l.theme.palette()
+    let (text, bold) = l.face.files()
+    std.json.encode(Saved { theme: l.theme.id(), font: l.face.id(), light: p.light, ground: p.ground, ink: p.ink, quiet: p.quiet, mark: p.mark, text, bold, back: l.back.id() })
+}
+
+/// 読めない、または知らない名前なら既定の見た目にする。
+pub fn Look.decode(raw: str) -> Look {
+    let l = Look {}
+    let s = std.json.decode<Saved>(raw) catch { _ => return l }
+    for t in THEMES { if t.id() == s.theme { l.theme = t } }
+    for f in FACES { if f.id() == s.font { l.face = f } }
+    for b in BACKS { if b.id() == s.back { l.back = b } }
+    l
+}
+
+priv fn heading(m: Model, key: str, text: str, side: f32, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { pad: ui.Insets { left: side, top: 20.0, right: side, bottom: 8.0, specified: true }, ..ink(14.0, m.look.face.bold(), m.look.palette().quiet) })
+    v.text_box(key, text, .Fill, .Hug, st)
+    v.describe_heading()
+}
+
+/// 選択肢の1行。選んでいるものにだけ、mark の点を打つ。
+priv fn choice(m: Model, key: str, name: str, on: bool, face: u8, p: Palette, rest: ui.Color, hover: ui.Color, move msg: Msg, mut v: ui.View<Msg>) {
+    let phone = m.platform == .Phone
+    let row = v.style(ui.Style { pad: ui.Insets.xy(if phone { 24.0 } else { 22.0 }, 8.0), bg: .Some(rest), hover_bg: .Some(hover), pressed_bg: .Some(hover) })
+    let label = v.style(ink(18.0, face, p.ink))
+    v.row(key, ui.Box { gap: 10.0, align: .Center, min_h: if phone { 56.0 } else { 46.0 }, style: row }) { mut v =>
+        v.on_click(move msg)
+        v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        v.text_box("name", name, .Fill, .Hug, label)
+        if on {
+            let dot = v.style(ui.Style { bg: .Some(rgb(p.mark)), radius: 4.0 })
+            v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: dot })
+            v.decorative()
+        }
+    }
+}
+
+/// テーマはその色で刷った帯を、書体はその書体で書いた名前を並べる。説明は付けない。
+priv fn draw_settings(m: Model, mut v: ui.View<Msg>) {
+    let phone = m.platform == .Phone
+    let side = if phone { 24.0 } else { 22.0 }
+    let here = m.look.palette()
+    let text = m.look.face.text()
+    v.scroll("settings", ui.Box { h: .Fill }) { mut v =>
+        heading(m, "themes", "テーマ", side, mut v)
+        for t in THEMES {
+            let p = t.palette()
+            choice(m, t.id(), t.name(), t == m.look.theme, text, p, rgb(p.ground), rgb(p.lift), .UseTheme(t), mut v)
+        }
+        if m.materials {
+            heading(m, "backs", "背景", side, mut v)
+            for b in BACKS { choice(m, b.id(), b.name(), b == m.look.back, text, here, ui.Color.clear(), m.look.raise(), .UseBack(b), mut v) }
+        }
+        heading(m, "fonts", "フォント", side, mut v)
+        for f in FACES { choice(m, f.id(), f.name(), f == m.look.face, f.text(), here, ui.Color.clear(), m.look.raise(), .UseFace(f), mut v) }
+        v.spacer("tail", .Fill, .Fixed(if phone { 96.0 + m.insets.bottom } else { 16.0 }))
+    }
+}

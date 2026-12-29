@@ -1,0 +1,282 @@
+/// メモの状態、追記ログ、同期時のマージ規則。
+namespace sokkicore
+
+pub const MAX_TEXT_BYTES: u64 = 16384
+pub const PUSH_LIMIT: u64 = 200
+/// 1回の送信に載せる本文の合計。JSON のエスケープで最大6倍になってもサーバー上限の 1 MiB に収まる。
+pub const PUSH_TEXT_BYTES: u64 = 131072
+
+@derive(std.Json, Eq, Show)
+pub struct Item {
+    pub id: str
+    pub text: str
+    pub created: i64
+    pub updated: i64
+    pub done: bool
+    pub deleted: bool
+    pub archived: bool
+}
+
+/// ログの1行。`item` が空なら同期位置 `rev` だけの行で、`epoch` はその位置がどのサーバーのものかを表す。
+@derive(std.Json)
+pub struct Record {
+    pub item: Vec<sokkicore.Item>
+    pub dirty: bool
+    pub rev: u64
+    pub epoch: str
+}
+
+@derive(std.Json)
+pub struct Push {
+    pub since: u64
+    pub epoch: str
+    pub items: Vec<sokkicore.Item>
+}
+
+@derive(std.Json)
+pub struct Pull {
+    pub rev: u64
+    pub epoch: str
+    pub more: bool
+    pub items: Vec<sokkicore.Item>
+}
+
+pub struct Book {
+    pub items: Vec<sokkicore.Item>
+    pub dirty: Vec<bool>
+    pub rev: u64
+    pub epoch: str
+    pub skipped: u64
+    index: Map<str, u64>
+}
+
+pub fn Book.new() -> sokkicore.Book {
+    sokkicore.Book { items: [], dirty: [], rev: 0, epoch: "", skipped: 0, index: Map.new() }
+}
+
+priv fn flags(a: sokkicore.Item) -> u8 {
+    let n: u8 = 0
+    if a.done { n += 1 }
+    if a.archived { n += 2 }
+    if a.deleted { n += 4 }
+    n
+}
+
+/// 新しい更新が勝つ。同時刻なら内容だけで決め、どの端末でも同じ結果にする。
+pub fn wins(a: sokkicore.Item, b: sokkicore.Item) -> bool {
+    if a.updated != b.updated { return a.updated > b.updated }
+    if flags(a) != flags(b) { return flags(a) > flags(b) }
+    a.text > b.text
+}
+
+pub fn valid(a: sokkicore.Item) -> bool {
+    a.id.len() >= 8 && a.id.len() <= 64 && a.text.len() <= MAX_TEXT_BYTES && a.created >= 0 && a.updated >= 0
+}
+
+/// `item` を取り込み、状態が変わったら true。
+pub fn Book.put(mut b: sokkicore.Book, item: sokkicore.Item, dirty: bool) -> bool {
+    if b.index.lookup(item.id) is .Some(i) {
+        if !wins(item, b.items[i]) {
+            return false
+        }
+        b.items[i] = item.clone()
+        b.dirty[i] = dirty
+        return true
+    }
+    b.index.insert(item.id.clone(), b.items.len())
+    b.items.push(item.clone())
+    b.dirty.push(dirty)
+    true
+}
+
+/// 新しいメモを作るだけで、まだどこにも入れない。空白だけ、または長すぎる入力は None。
+pub fn draft(id: str, text: str, now: i64) -> Option<sokkicore.Item> {
+    let t = text.trim()
+    if t.is_empty() || t.len() > MAX_TEXT_BYTES { return .None }
+    .Some(sokkicore.Item {
+        id: id.clone(), text: t.clone(), created: now, updated: now
+        done: false, deleted: false, archived: false
+    })
+}
+
+pub fn Book.capture(mut b: sokkicore.Book, id: str, text: str, now: i64) -> Option<sokkicore.Item> {
+    let .Some(item) = draft(id, text, now) else { return .None }
+    if !b.put(item, true) { return .None }
+    .Some(move item)
+}
+
+/// サーバーが受け付ける形か。`check_push` と同じ規則なので、これを通った項目が送信を止めることはない。
+priv fn sendable(a: sokkicore.Item) -> bool { valid(a) && !a.text.trim().is_empty() }
+
+@derive(Copy, Eq)
+pub enum Change { Done(bool), Archived(bool), Deleted(bool) }
+
+pub fn Book.change(mut b: sokkicore.Book, id: str, change: sokkicore.Change, now: i64) -> Option<sokkicore.Item> {
+    let .Some(i) = b.index.lookup(id) else { return .None }
+    let item = b.items[i].clone()
+    match change {
+        .Done(v) => item.done = v
+        .Archived(v) => item.archived = v
+        .Deleted(v) => item.deleted = v
+    }
+    // 端末の時計が遅れていても、手元の操作は必ず直前の状態に勝たせる。
+    item.updated = if now > item.updated { now } else { item.updated + 1 }
+    b.items[i] = item.clone()
+    b.dirty[i] = true
+    .Some(move item)
+}
+
+pub fn Book.pending(b: sokkicore.Book) -> sokkicore.Push {
+    let out: Vec<sokkicore.Item> = []
+    let bytes: u64 = 0
+    for i in 0..b.items.len() {
+        if !b.dirty[i] || !sendable(b.items[i]) { continue }
+        bytes += b.items[i].text.len()
+        if out.len() == PUSH_LIMIT || (bytes > PUSH_TEXT_BYTES && out.len() > 0) { break }
+        out.push(b.items[i].clone())
+    }
+    sokkicore.Push { since: b.rev, epoch: b.epoch.clone(), items: move out }
+}
+
+pub fn Book.dirty_count(b: sokkicore.Book) -> u64 {
+    let n: u64 = 0
+    for i in 0..b.dirty.len() { if b.dirty[i] && sendable(b.items[i]) { n += 1 } }
+    n
+}
+
+/// 応答を反映し、ログへ追記する行を返す。送信中に再編集された項目は未送信のまま残す。
+pub fn Book.settle(mut b: sokkicore.Book, sent: sokkicore.Push, got: sokkicore.Pull) -> str {
+    let log = ""
+    if got.epoch != b.epoch {
+        b.move_to(got.epoch)
+        log.push(b.rev_line())
+    }
+    for s in sent.items {
+        if b.index.lookup(s.id) is .Some(i) {
+            if b.items[i] == s && b.dirty[i] {
+                b.dirty[i] = false
+                log.push(line(s, false))
+            }
+        }
+    }
+    for item in got.items {
+        if valid(item) && b.put(item, false) { log.push(line(item, false)) }
+    }
+    if got.rev > b.rev {
+        b.rev = got.rev
+        log.push(b.rev_line())
+    }
+    move log
+}
+
+pub fn line(item: sokkicore.Item, dirty: bool) -> str {
+    let r = sokkicore.Record { item: [item.clone()], dirty, rev: 0, epoch: "" }
+    "${std.json.encode(r)}\n"
+}
+
+priv fn Book.rev_line(b: sokkicore.Book) -> str {
+    let r = sokkicore.Record { item: [], dirty: false, rev: b.rev, epoch: b.epoch.clone() }
+    "${std.json.encode(r)}\n"
+}
+
+/// 別のサーバーに変わったら、受信位置を戻し、手元の全件を送り直す。同じ内容ならサーバー側で何も起きない。
+priv fn Book.move_to(mut b: sokkicore.Book, epoch: str) {
+    b.epoch = epoch.clone()
+    b.rev = 0
+    for i in 0..b.dirty.len() { b.dirty[i] = true }
+}
+
+/// ログを順に再生する。書き込み途中で切れた行などは飛ばし、件数を `skipped` に残す。
+/// 切れ目が文字の途中でも残りを読めるよう、UTF-8 の検査は行ごとに行う。
+pub fn Book.replay(raw: [u8]) -> sokkicore.Book {
+    let b = sokkicore.Book.new()
+    let at: u64 = 0
+    while at < raw.len() {
+        let end = at
+        while end < raw.len() && raw[end] != 10 { end += 1 }
+        let from = at
+        at = end + 1
+        if from == end { continue }
+        let l = std.text.from_utf8_slice(raw[from..end]) catch { _ => { b.skipped += 1; continue } }
+        match try std.json.decode<sokkicore.Record>(l) {
+            .Ok(r) => {
+                if r.item.is_empty() {
+                    if r.epoch != b.epoch { b.move_to(r.epoch) }
+                    if r.rev > b.rev { b.rev = r.rev }
+                }
+                for item in r.item {
+                    if b.index.lookup(item.id) is .Some(i) {
+                        // 同じ内容の行は送信済みフラグの更新。
+                        if b.items[i] == item { b.dirty[i] = r.dirty; continue }
+                    }
+                    let _ = b.put(item, r.dirty)
+                }
+            }
+            .Err(_) => b.skipped += 1
+        }
+    }
+    move b
+}
+
+/// 現在の状態だけを持つログ全文。
+pub fn Book.compact(b: sokkicore.Book) -> str {
+    let out = ""
+    if !b.epoch.is_empty() { out.push(b.rev_line()) }
+    for i in 0..b.items.len() { out.push(line(b.items[i], b.dirty[i])) }
+    move out
+}
+
+@derive(Copy, Eq, Show)
+pub enum Filter { Open, Links, Done, Archive }
+
+pub fn has_link(t: str) -> bool { t.contains("https://") || t.contains("http://") }
+
+/// 本文中の最初の URL。日本語が続いたらそこで終わりとみなし、文末の記号は含めない。
+pub fn first_link(t: str) -> Option<str> {
+    let at = t.find("https://") catch { _ => t.find("http://") catch { _ => return .None } }
+    let end = at
+    let open = false
+    while end < t.len() {
+        let c = t.byte(end)
+        if c <= 32 || c >= 127 || c == 34 || c == 60 || c == 62 { break }
+        if c == 40 { open = true }
+        end += 1
+    }
+    while end > at {
+        let c = t.byte(end - 1)
+        if c == 46 || c == 44 || (c == 41 && !open) { end -= 1 } else { break }
+    }
+    .Some(t[at..end].clone())
+}
+
+/// 表示対象の添字を新しい順に返す。`keep` は完了にしても未完了側に残すもの。
+pub fn Book.view(b: sokkicore.Book, filter: sokkicore.Filter, query: str, keep: [str]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let q = query.trim()
+    for i in 0..b.items.len() {
+        let it = b.items[i]
+        if it.deleted { continue }
+        let kept = false
+        for x in keep { if x == it.id { kept = true } }
+        let ok = match filter {
+            .Open => (!it.done || kept) && !it.archived
+            .Links => (!it.done || kept) && !it.archived && has_link(it.text)
+            .Done => (it.done || kept) && !it.archived
+            .Archive => it.archived
+        }
+        if ok && (q.is_empty() || it.text.contains(q)) { out.push(i) }
+    }
+    out.sort_by() { x, y =>
+        let c = b.items[y].created.cmp(b.items[x].created)
+        if c == .Equal { y.cmp(x) } else { c }
+    }
+    move out
+}
+
+/// サーバーが受け取った本文を検証し、正規化した JSON を返す。1件でも不正なら None。
+pub fn check_push(body: str) -> Option<str> {
+    let p = std.json.decode<sokkicore.Push>(body) catch { _ => return .None }
+    if p.items.len() > PUSH_LIMIT { return .None }
+    for item in p.items { if !sendable(item) { return .None } }
+    .Some(std.json.encode(p))
+}

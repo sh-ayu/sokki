@@ -1,0 +1,19 @@
+{
+  "name": "sokki-worker",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "cd ../wire && blood build sokkiwire --emit cdylib --target wasm32-unknown-unknown --release -o ../worker/src/wire.wasm",
+    "dev": "wrangler dev --local",
+    "test": "node test/e2e.mjs",
+    "migrate": "wrangler d1 migrations apply sokki --remote --config wrangler.local.jsonc",
+    "deploy": "wrangler deploy --config wrangler.local.jsonc"
+  },
+  "devDependencies": {
+    "qrcode": "^1.5.4",
+    "wrangler": "^4.177.0"
+  }
+}

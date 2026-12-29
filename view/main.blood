@@ -1,0 +1,324 @@
+/// Windows と Android で共有する一覧画面。ファイルや OS には触れず、書くべき行と開く URL を返す。
+namespace sokkiview
+
+pub const PAGE: u64 = 100
+
+@derive(Copy, Eq, Show)
+pub enum Platform { Desktop, Phone }
+
+pub enum Msg {
+    ShowCapture, HideCapture, Focus(bool), Submit, Typed(str)
+    ShowList, HideList, Search(str), Pick(sokkicore.Filter), More
+    Toggle(str), Restore(str), Remove(str), Open(str), Undo
+    Settings, UseTheme(Theme), UseFace(Face), UseBack(Back)
+    Tick, Poll
+}
+
+pub struct Model {
+    pub book: sokkicore.Book
+    pub platform: Platform
+    pub filter: sokkicore.Filter = .Open
+    pub query: str = ""
+    pub limit: u64 = 100
+    pub look: Look = Look {}
+    /// 一覧の代わりに設定を出している。
+    pub settings: bool = false
+    /// 背景の材質を選べる端末か。
+    pub materials: bool = false
+    pub removed: Option<str> = .None
+    /// 今の一覧で完了にしたもの。線を引いたまま残し、タブを移ると片付く。
+    pub struck: Vec<str> = []
+    /// 利用者に知らせる問題。空なら何も出さない。
+    pub problem: str = ""
+    pub paired: bool = false
+    pub offline: bool = false
+    pub insets: ui.Insets = ui.Insets.all(0.0)
+    /// 日時表示の基準。ミリ秒と、UTC からのずれ。
+    pub now: i64 = 0
+    pub zone: i64 = 0
+}
+
+/// 呼び出し側がこの順に実行する。`log` を書けなければ画面の状態も信用できないので読み直す。
+pub struct Effect {
+    pub log: str = ""
+    pub open: str = ""
+    /// 見た目が変わった。`look.encode()` を look.json に書く。
+    pub look: bool = false
+}
+
+pub fn Model.new(move book: sokkicore.Book, platform: Platform) -> Model { Model { book: move book, platform } }
+
+priv fn change(mut m: Model, id: str, c: sokkicore.Change, now: i64) -> Effect {
+    if m.book.change(id, c, now) is .Some(item) { Effect { log: sokkicore.line(item, true) } } else { Effect {} }
+}
+
+pub fn Model.tidy(mut m: Model) {
+    m.struck = []
+    m.removed = .None
+    m.limit = PAGE
+}
+
+pub fn Model.apply(mut m: Model, move msg: Msg, now: i64) -> Effect {
+    match move msg {
+        .Search(t) => { m.query = move t; m.limit = PAGE }
+        .Pick(f) => { m.filter = f; m.settings = false; m.tidy() }
+        .Settings => { m.settings = true; m.tidy() }
+        .UseTheme(t) => { m.look.theme = t; return Effect { look: true } }
+        .UseBack(b) => { m.look.back = b; return Effect { look: true } }
+        .UseFace(f) => { m.look.face = f; return Effect { look: true } }
+        .More => m.limit += PAGE
+        .Toggle(id) => {
+            let done = false
+            for it in m.book.items { if it.id == id { done = it.done } }
+            m.removed = .None
+            if !m.struck.contains(id) { m.struck.push(id.clone()) }
+            return change(mut m, id, .Done(!done), now)
+        }
+        .Restore(id) => return change(mut m, id, .Archived(false), now)
+        .Remove(id) => {
+            let e = change(mut m, id, .Deleted(true), now)
+            m.removed = .Some(move id)
+            return e
+        }
+        .Undo => {
+            let r = std.mem.replace(mut m.removed, .None)
+            if move r is .Some(id) { return change(mut m, id, .Deleted(false), now) }
+        }
+        .Open(u) => return Effect { open: move u }
+        _ => {}
+    }
+    Effect {}
+}
+
+priv fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+priv fn ink(size: f32, face: u8, c: u32) -> ui.Style { ui.Style { color: .Some(rgb(c)), font: ui.Font.sized(size, face) } }
+
+pub fn draw_capture(look: Look, draft: str, problem: str, mut v: ui.View<Msg>) {
+    let p = look.palette()
+    let root = v.style(ui.Style { bg: .Some(look.sheet()), pad: ui.Insets.xy(22.0, 10.0) })
+    let field = v.style(ui.Style {
+        color: .Some(rgb(p.ink)), caret_ink: .Some(rgb(p.mark)), bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear())
+        border: .Some(ui.Color.clear()), font: ui.Font.sized(24.0, look.face.text())
+    })
+    let note = v.style(ink(13.0, look.face.bold(), p.ink))
+    v.col("capture", ui.Box { h: .Fill, justify: .Center, style: root }) { mut v =>
+        v.field("text", "思いついたこと", draft, ui.FieldSpec { h: .Fixed(48.0), style: field }) { move t => .Typed(move t) }
+        v.on_key(.Enter, ui.Mods {}, .Submit)
+        v.on_key(.Escape, ui.Mods {}, .HideCapture)
+        if !problem.is_empty() { v.text("problem", problem, note) }
+    }
+}
+
+/// 何か伝えることがあるときだけ文を返す。
+pub fn status(m: Model) -> str {
+    if !m.problem.is_empty() { return m.problem.clone() }
+    if !m.paired { return "同期していません。この端末だけに保存中" }
+    let n = m.book.dirty_count()
+    if m.offline && n > 0 { return "オフライン。${n}件をあとで送ります" }
+    ""
+}
+
+const DAY: i64 = 86400000
+
+priv fn floor_day(ms: i64) -> i64 { if ms >= 0 { ms / DAY } else { (ms - DAY + 1) / DAY } }
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// 今日は時刻、昨日は「昨日」、それより前は月日。年が違えば年も付ける。
+pub fn when(at: i64, now: i64, zone: i64) -> str {
+    let a = at + zone
+    let day = floor_day(a)
+    let today = floor_day(now + zone)
+    if day == today {
+        let minute = (a - day * DAY) / 60000
+        return "${minute / 60}:${two(minute % 60)}"
+    }
+    if day == today - 1 { return "昨日" }
+    let (y, mo, d) = civil(day)
+    let (this, _, _) = civil(today)
+    if y == this { "$mo/$d" } else { "$y/$mo/$d" }
+}
+
+/// 1970-01-01 からの日数を年月日にする（Hinnant の civil_from_days）。
+priv fn civil(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 + (if mo <= 2 { 1 } else { 0 }), mo, d)
+}
+
+/// 言葉とリンクに分ける。リンクは `youtu.be/abc` のように読める形へ縮める。
+pub fn split(text: str) -> (str, str) {
+    let .Some(url) = sokkicore.first_link(text) else { return (text.clone(), "") }
+    let words = text.replace(url, " ").trim().clone()
+    let label = url.replace("https://", "").replace("http://", "")
+    if label.starts_with("www.") { label = label[4..].clone() }
+    if label.ends_with("/") { label = label[0..label.len() - 1].clone() }
+    if label.len() > 44 { label = "${label[0..label.floor_char_boundary(42)]}…" }
+    (move words, move label)
+}
+
+priv fn chars(t: str) -> u64 {
+    let n: u64 = 0
+    for _ in t.chars() { n += 1 }
+    n
+}
+
+/// 短い言葉ほど大きく。件数の約9割は20文字以下なので、一覧の強弱がそのまま内容の強弱になる。
+pub fn size_of(words: str) -> f32 {
+    let n = chars(words)
+    if words.contains("\n") || n > 28 { 15.0 } else if n > 11 { 18.0 } else { 24.0 }
+}
+
+priv fn tab(mut v: ui.View<Msg>, m: Model, key: str, label: str, f: sokkicore.Filter) {
+    top_button(mut v, m, key, label, !m.settings && m.filter == f, .Pick(f))
+}
+
+priv fn gear(mut v: ui.View<Msg>, m: Model) { top_button(mut v, m, "settings", "設定", m.settings, .Settings) }
+
+priv fn top_button(mut v: ui.View<Msg>, m: Model, key: str, label: str, on: bool, move msg: Msg) {
+    let look = m.look
+    let p = look.palette()
+    let y = if m.platform == .Phone { 14.0 } else { 5.0 }
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(7.0, y), radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(look.raise()), pressed_bg: .Some(look.raise())
+        ..ink(if on { 21.0 } else { 14.0 }, if on { look.face.bold() } else { look.face.text() }, if on { p.ink } else { p.quiet })
+    })
+    v.button_styled(key, label, st, move msg)
+    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+}
+
+priv fn empty_text(m: Model) -> str {
+    if !m.query.trim().is_empty() { return "「${m.query.trim()}」は見つかりません" }
+    match m.filter {
+        .Open => if m.platform == .Phone { "「書く」から、最初のひとつを" } else { "入力欄を開いて、最初のひとつを" }
+        .Links => "リンクを含むメモが、ここに並びます"
+        .Done => "終わったものを押すと線が引かれ、ここに移ります"
+        .Archive => "Discord から取り込んだ投稿が、ここに入ります"
+    }
+}
+
+/// 端末ごとの検索欄に使う見た目。
+pub fn search_style(look: Look, filled: bool) -> ui.Style {
+    let p = look.palette()
+    ui.Style {
+        bg: .Some(look.raise()), hover_bg: .Some(look.raise()), pressed_bg: .Some(look.raise()), radius: 8.0
+        pad: ui.Insets.xy(12.0, 0.0), border: .Some(ui.Color.clear()), caret_ink: .Some(rgb(p.mark)), ..ink(15.0, look.face.text(), if filled { p.ink } else { p.quiet })
+    }
+}
+
+priv fn draw_row(m: Model, it: sokkicore.Item, mut v: ui.View<Msg>) {
+    let look = m.look
+    let p = look.palette()
+    let phone = m.platform == .Phone
+    let (words, link) = split(it.text)
+    let size = size_of(words)
+    let side = if phone { 24.0 } else { 22.0 }
+    let row = v.style(ui.Style {
+        pad: ui.Insets.xy(side, if phone { 9.0 } else { 7.0 }), hover_bg: .Some(look.raise()), pressed_bg: .Some(look.raise())
+        bg: .Some(ui.Color.clear())
+    })
+    let word = v.style(ink(size, look.face.text(), if it.done { p.faded } else { p.ink }))
+    let credit = v.style(ink(14.0, look.face.text(), if it.done { p.faded } else { p.quiet }))
+    let time = v.style(ui.Style { text_align: .Some(.Right), ..ink(12.0, look.face.text(), p.faded) })
+    let at = when(it.created, m.now, m.zone)
+    // 年を含む日付（2026/12/25）だけ幅を広げる。
+    let time_w = if at.len() > 8 { 76.0 } else { 40.0 }
+    // 1行に収まるなら線で消す。折り返す長さでは線がずれるため、時刻の代わりに「完了」と出す。
+    let long = v.measure_text(words, ui.Font.sized(size, look.face.text()))
+    let room = v.vp().w - m.insets.left - m.insets.right - 2.0 * side - time_w - 78.0
+    let one_line = !words.contains("\n") && long <= room
+    let y = if phone { 15.0 } else { 4.0 }
+    let act = v.style(ui.Style {
+        pad: ui.Insets.xy(if phone { 12.0 } else { 10.0 }, y), radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(look.sheet()), pressed_bg: .Some(look.sheet())
+        ..ink(13.0, look.face.text(), p.mark)
+    })
+    v.row(it.id, ui.Box { gap: 10.0, align: .Center, min_h: if phone { 54.0 } else { 42.0 }, style: row }) { mut v =>
+        if !it.archived {
+            v.on_click(.Toggle(it.id.clone()))
+            v.describe(if it.done { ui.SELECTABLE | ui.CHECKED } else { ui.SELECTABLE }, if it.done { "完了" } else { "未完了" })
+        }
+        v.col("body", ui.Box { gap: 2.0 }) { mut v =>
+            if !words.is_empty() {
+                if one_line {
+                    v.stack("words", ui.Box { h: .Hug }) { mut v =>
+                        v.text_box("text", words, .Fill, .Hug, word)
+                        v.col("over", ui.Box { h: .Fill, justify: .Center }) { mut v =>
+                            v.decorative()
+                            let line = v.style(ui.Style { bg: .Some(rgb(p.mark)), transition: .Curve(ui.motion.SWIFT.enter) })
+                            v.rect("line", ui.Box { w: .Fixed(if it.done { long } else { 0.0 }), h: .Fixed(2.0), style: line })
+                            v.spring_size()
+                        }
+                    }
+                } else { v.text_box("text", words, .Fill, .Hug, word) }
+            }
+            if !link.is_empty() { v.text_box("link", link, .Fill, .Hug, credit) }
+        }
+        if it.archived { v.button_styled("restore", "戻す", act, .Restore(it.id.clone())) }
+        if it.done || it.archived { v.button_styled("remove", "削除", act, .Remove(it.id.clone())) }
+        else if sokkicore.first_link(it.text) is .Some(u) { v.button_styled("open", "開く", act, .Open(u.clone())) }
+        v.text_box("time", if it.done && (words.is_empty() || !one_line) { "完了" } else { at }, .Fixed(time_w), .Hug, time)
+    }
+}
+
+/// `draw_list` に渡す検索欄のキーは "search" にする。置き場所を変えたらここも直す。
+pub fn search_id() -> ui.Id { ui.key("list").child("head").child("find").child("search") }
+
+/// `search` は検索欄の描画。Android は OS の入力欄を重ねるため、端末ごとに渡す。
+pub fn draw_list(m: Model, mut v: ui.View<Msg>, search: |mut ui.View<Msg>| -> ()) {
+    let look = m.look
+    let p = look.palette()
+    let phone = m.platform == .Phone
+    let side = if phone { 24.0 } else { 22.0 }
+    let root = v.style(ui.Style { bg: .Some(look.sheet()), pad: ui.Insets { left: m.insets.left, top: m.insets.top, right: m.insets.right, bottom: 0.0, specified: true } })
+    // タブの文字の左端を、下の言葉の左端にそろえる。
+    let tabs = v.style(ui.Style { pad: ui.Insets { left: side - 7.0, top: if phone { 14.0 } else { 14.0 }, right: side, bottom: 0.0, specified: true } })
+    let find = v.style(ui.Style { pad: ui.Insets { left: side, top: 8.0, right: side, bottom: 12.0, specified: true } })
+    let note = v.style(ui.Style { pad: ui.Insets { left: side, top: 0.0, right: side, bottom: 10.0, specified: true }, ..ink(13.0, if m.problem.is_empty() { look.face.text() } else { look.face.bold() }, if m.problem.is_empty() { p.quiet } else { p.ink }) })
+    let blank = v.style(ui.Style { pad: ui.Insets.xy(side, 28.0), ..ink(18.0, look.face.text(), p.quiet) })
+    let more = v.style(ui.Style { pad: ui.Insets.xy(side, 16.0), bg: .Some(ui.Color.clear()), hover_bg: .Some(look.raise()), ..ink(14.0, look.face.text(), p.mark) })
+    let shown = m.book.view(m.filter, m.query, m.struck)
+    let said = status(m)
+    v.col("list", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.col("head", ui.Box {}) { mut v =>
+            v.row("tabs", ui.Box { gap: 6.0, align: .Baseline, style: tabs }) { mut v =>
+                tab(mut v, m, "open", "未完了", .Open)
+                tab(mut v, m, "links", "URL", .Links)
+                tab(mut v, m, "done", "完了", .Done)
+                tab(mut v, m, "archive", "過去ログ", .Archive)
+                v.spacer("gap", .Fill, .Fixed(1.0))
+                gear(mut v, m)
+            }
+            if !m.settings { v.col("find", ui.Box { style: find }) { mut v => search(mut v) } }
+            if !said.is_empty() { v.text_box("status", said, .Fill, .Hug, note) }
+        }
+        if m.settings { draw_settings(m, mut v) } else { v.scroll("rows", ui.Box { h: .Fill }) { mut v =>
+            if shown.is_empty() { v.text_box("empty", empty_text(m), .Fill, .Hug, blank) }
+            let n = if shown.len() < m.limit { shown.len() } else { m.limit }
+            for k in 0..n { draw_row(m, m.book.items[shown[k]], mut v) }
+            if shown.len() > n { v.button_styled("more", "あと${shown.len() - n}件を表示", more, .More) }
+            // 「書く」ボタンの下に最後の行が隠れないようにする。
+            if phone { v.spacer("tail", .Fill, .Fixed(96.0 + m.insets.bottom)) }
+        } }
+        if m.removed is .Some(_) {
+            let bar = v.style(ui.Style { bg: .Some(look.raise()), pad: ui.Insets { left: side, top: 7.0, right: side, bottom: 7.0 + m.insets.bottom, specified: true } })
+            let said_st = v.style(ink(14.0, look.face.text(), p.ink))
+            let undo = v.style(ui.Style { pad: ui.Insets.xy(10.0, if phone { 12.0 } else { 6.0 }), bg: .Some(ui.Color.clear()), hover_bg: .Some(look.sheet()), radius: 6.0, ..ink(14.0, look.face.bold(), p.mark) })
+            v.row("undo", ui.Box { align: .Center, gap: 8.0, style: bar }) { mut v =>
+                v.text("t", "削除しました", said_st)
+                v.button_styled("b", "元に戻す", undo, .Undo)
+            }
+        }
+    }
+}
+
+pub fn desktop_search(m: Model, mut v: ui.View<Msg>) {
+    let st = v.style(search_style(m.look, !m.query.is_empty()))
+    v.field("search", "検索", m.query, ui.FieldSpec { h: .Fixed(36.0), style: st }) { move t => .Search(move t) }
+}

@@ -1,0 +1,12 @@
+namespace sokkiwire
+
+/// 正規化した JSON を `out` に書き、長さを返す。不正な入力は 0。
+@export("sokki_check_push")
+pub fn check_push(body: [u8], mut out: [u8]) -> u64 {
+    let text = std.text.from_utf8_slice(body) catch { _ => return 0 }
+    let .Some(json) = sokkicore.check_push(text) else { return 0 }
+    let bytes = std.bytes.of_str(json)
+    if bytes.len() > out.len() { return 0 }
+    for i in 0..bytes.len() { out[i] = bytes[i] }
+    bytes.len()
+}

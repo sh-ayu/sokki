@@ -1,0 +1,118 @@
+namespace sokkicore
+
+priv fn item(id: str, text: str, updated: i64) -> sokkicore.Item {
+    sokkicore.Item { id: id.clone(), text: text.clone(), created: 1, updated, done: false, deleted: false, archived: false }
+}
+
+test "blank input is not saved and text is trimmed" {
+    let b = sokkicore.Book.new()
+    assert b.capture("aaaaaaaa", "  \n ", 1) is .None
+    assert b.capture("aaaaaaaa", "  root化 ", 1) is .Some(_)
+    assert b.items[0].text == "root化"
+}
+
+test "log replay keeps state and survives a torn last line" {
+    let b = sokkicore.Book.new()
+    let log = ""
+    if b.capture("aaaaaaaa", "ピアノ \"練習\"\n毎日", 5) is .Some(x) { log.push(line(x, true)) }
+    if b.change("aaaaaaaa", .Done(true), 3) is .Some(x) { log.push(line(x, true)) }
+    log.push("{\"item\":[{\"id\":\"bb")
+    let c = sokkicore.Book.replay(std.bytes.of_str(log))
+    assert c.items.len() == 1
+    assert c.skipped == 1
+    assert c.items[0].done
+    assert c.items[0].updated == 6
+    assert c.items[0].text == "ピアノ \"練習\"\n毎日"
+    assert c.dirty_count() == 1
+}
+
+test "settle clears sent items but keeps edits made while sending" {
+    let b = sokkicore.Book.new()
+    let _ = b.capture("aaaaaaaa", "one", 5)
+    let _ = b.capture("bbbbbbbb", "two", 5)
+    let sent = b.pending()
+    let _ = b.change("bbbbbbbb", .Done(true), 9)
+    let log = b.compact()
+    let log2 = b.settle(sent, sokkicore.Pull { rev: 7, epoch: "s1", more: false, items: [item("cccccccc", "remote", 4)] })
+    assert b.dirty_count() == 1
+    assert b.rev == 7
+    assert b.items.len() == 3
+    let c = sokkicore.Book.replay(std.bytes.of_str("$log$log2"))
+    assert c.dirty_count() == 1 && c.rev == 7 && c.items.len() == 3
+    assert c.pending().items[0].id == "bbbbbbbb"
+}
+
+test "merge order does not matter" (seed: u64, mut random: std.Tape) {
+    let xs: Vec<sokkicore.Item> = []
+    for _ in 0..6 {
+        let x = item("aaaaaaaa", if random.pick(2) == 0 { "p" } else { "q" }, random.pick(3).to_i64())
+        x.done = random.pick(2) == 0
+        x.deleted = random.pick(2) == 0
+        xs.push(move x)
+    }
+    let f = sokkicore.Book.new()
+    let r = sokkicore.Book.new()
+    for i in 0..xs.len() {
+        let _ = f.put(xs[i], false)
+        let _ = r.put(xs[xs.len() - 1 - i], false)
+    }
+    assert f.items[0] == r.items[0]
+}
+
+test "filters and links" {
+    let b = sokkicore.Book.new()
+    let _ = b.capture("aaaaaaaa", "メモ", 1)
+    let _ = b.capture("bbbbbbbb", "見る https://x.com/a/1 これ", 2)
+    assert b.view(.Open, "", []).len() == 2
+    assert b.view(.Open, "", [])[0] == 1
+    assert b.view(.Links, "", []).len() == 1
+    assert b.view(.Open, "メモ", []).len() == 1
+    assert (first_link(b.items[1].text) ?? "") == "https://x.com/a/1"
+    assert first_link("なし") is .None
+    let _ = b.change("aaaaaaaa", .Done(true), 3)
+    assert b.view(.Done, "", []).len() == 1
+}
+
+test "a line cut inside a character does not hide the rest" {
+    let b = sokkicore.Book.new()
+    let log = ""
+    if b.capture("aaaaaaaa", "残る", 5) is .Some(x) { log.push(line(x, true)) }
+    let raw = std.bytes.of_str(log)
+    raw.push(123)
+    raw.push(0xe3)
+    let c = sokkicore.Book.replay(raw)
+    assert c.items.len() == 1 && c.skipped == 1
+}
+
+test "a new server gets everything and is read from the start" {
+    let b = sokkicore.Book.new()
+    let _ = b.capture("aaaaaaaa", "one", 5)
+    let log = b.compact()
+    let first = b.pending()
+    log.push(b.settle(first, sokkicore.Pull { rev: 9, epoch: "old", more: false, items: [] }))
+    assert b.dirty_count() == 0 && b.pending().since == 9
+
+    let ask = b.pending()
+    log.push(b.settle(ask, sokkicore.Pull { rev: 1, epoch: "new", more: false, items: [item("bbbbbbbb", "two", 5)] }))
+    assert b.dirty_count() == 1 && b.pending().since == 1 && b.pending().epoch == "new"
+    let c = sokkicore.Book.replay(std.bytes.of_str(log))
+    assert c.dirty_count() == 1 && c.rev == 1 && c.epoch == "new" && c.items.len() == 2
+    let d = sokkicore.Book.replay(std.bytes.of_str(c.compact()))
+    assert d.dirty_count() == 1 && d.rev == 1 && d.epoch == "new"
+}
+
+test "links end where the sentence goes on" {
+    assert (first_link("https://x.com/a。続き") ?? "") == "https://x.com/a"
+    assert (first_link("（https://x.com/a）") ?? "") == "https://x.com/a"
+    assert (first_link("see (https://x.com/a).") ?? "") == "https://x.com/a"
+    assert (first_link("https://ja.wikipedia.org/wiki/A_(B)") ?? "") == "https://ja.wikipedia.org/wiki/A_(B)"
+}
+
+test "an item the server would refuse never blocks the others" {
+    let b = sokkicore.Book.new()
+    let _ = b.put(item("aaaaaaaa", " ", 1), true)
+    let _ = b.put(item("short", "x", 1), true)
+    let _ = b.put(item("bbbbbbbb", "ok", 1), true)
+    assert b.pending().items.len() == 1 && b.dirty_count() == 1
+    assert check_push(std.json.encode(b.pending())) is .Some(_)
+}

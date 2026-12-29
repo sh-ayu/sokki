@@ -1,0 +1,14 @@
+.blood/
+.wrangler/
+node_modules/
+build/
+dist/
+.gradle/
+local.properties
+*.log
+.dev.vars
+worker/wrangler.local.jsonc
+import/
+android/native/
+.impeccable/mocks/
+.impeccable/review/
