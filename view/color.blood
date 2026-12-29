@@ -28,7 +28,7 @@ priv fn custom_tint(c: u32) -> f32 {
     if y < 0.04 || y > 0.55 { 0.82 } else if y < 0.1 || y > 0.3 { 0.94 } else { 0.995 }
 }
 
-priv fn color_editor(m: Model, side: f32, mut v: ui.View<Msg>) {
+priv fn color_editor(m: Model, side: f32, mut v: ui.View<Msg>, field: |mut ui.View<Msg>| -> ()) {
     let c = if m.editing_color { m.draft_color } else { m.look.custom }
     let p = custom_palette(c)
     choice(m, "custom", "カスタム", m.look.personal, m.look.face.text(), p, rgb(c), rgb(p.lift), .Customize, mut v)
@@ -37,6 +37,7 @@ priv fn color_editor(m: Model, side: f32, mut v: ui.View<Msg>) {
     let label = v.style(ink(16.0, m.look.face.text(), p.ink))
     let mode: ui.tokens.Theme = if p.light { .Light } else { .Dark }
     v.col("rgb", ui.Box { style: st }) { mut v =>
+        field(mut v)
         for (key, shift) in [("R", 16u32), ("G", 8u32), ("B", 0u32)] {
             let n = (c >> shift) & 255
             v.row(key, ui.Box { min_h: 44.0, gap: 10.0, align: .Center }) { mut v =>
@@ -46,6 +47,40 @@ priv fn color_editor(m: Model, side: f32, mut v: ui.View<Msg>) {
             }
         }
         let apply = v.style(ui.Style { pad: ui.Insets.xy(16.0, 10.0), bg: .Some(rgb(p.ink)), radius: 6.0, ..ink(16.0, m.look.face.bold(), c) })
-        v.button_styled("apply", "適用", apply, .SaveColor)
+        if parse_color(m.code) is .Some(_) { v.button_styled("apply", "適用", apply, .SaveColor) }
+        else { v.text_box("invalid", "16進数で6桁（例 #345465）", .Fill, .Fixed(44.0), label) }
     }
+}
+
+priv fn hex_color(c: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let s = "#"
+    for shift in [20u32, 16u32, 12u32, 8u32, 4u32, 0u32] {
+        let i = ((c >> shift) & 15).to_u64()
+        s = "$s${digits[i..i+1]}"
+    }
+    s
+}
+
+priv fn parse_color(raw: str) -> Option<u32> {
+    let t = raw.trim()
+    let start: u64 = if t.starts_with("#") { 1 } else { 0 }
+    let digits = t[start..]
+    if digits.len() != 6 { return .None }
+    let c = 0u32
+    for b in std.bytes.of_str(digits) {
+        let n = b.to_u32()
+        if n >= 48 && n <= 57 { c = c * 16 + (n - 48) }
+        else if n >= 65 && n <= 70 { c = c * 16 + (n - 55) }
+        else if n >= 97 && n <= 102 { c = c * 16 + (n - 87) }
+        else { return .None }
+    }
+    .Some(c)
+}
+
+pub fn code_id() -> ui.Id { ui.key("list").child("settings").child("rgb").child("code") }
+pub fn code_palette(m: Model) -> Palette { custom_palette(m.draft_color) }
+pub fn code_style(m: Model) -> ui.Style {
+    let p = code_palette(m)
+    ui.Style { bg: .Some(rgb(p.lift)), radius: 6.0, pad: ui.Insets.xy(12.0, 6.0), caret_ink: .Some(rgb(p.ink)), ..ink(15.0, m.look.face.text(), p.ink) }
 }

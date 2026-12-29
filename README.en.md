@@ -84,7 +84,7 @@ Tap 「設定」 at the top right of the list. Changes apply at once and are kep
 <img src="docs/settings.png" width="46%" alt="The settings screen with five themes and four fonts">
 
 - **Themes**: green, black, navy, dark red, white
-- **Backgrounds** (Windows 11 22H2 or later): solid, Mica or Acrylic. Choose カスタム, adjust RGB and press 適用 to use your own color
+- **Backgrounds** (Windows 11 22H2 or later): solid, Mica or Acrylic. Choose カスタム, enter a hex color (#RRGGBB) or adjust RGB, then press 適用 to use your own color
 - **Fonts**: gothic (Gen Interface JP), rounded (Zen Maru Gothic), mincho (Zen Old Mincho), or the system font
 
 ## Change the hotkeys

@@ -138,3 +138,38 @@ test "custom RGB is staged, persists with Acrylic and survives preset switching"
         }
     }
 }
+
+test "hex and RGB share one draft without changing the search" {
+    let m = Model.new(sokkicore.Book.new(), .Phone)
+    let _ = m.apply(.Search("test"), 0)
+    let _ = m.apply(.Settings, 0)
+    let _ = m.apply(.Customize, 0)
+    assert m.code == "#345465"
+    for t in ["#00aBFf", "00ABff", "  #00abff "] {
+        assert !m.apply(.Hex(t.clone()), 0).look && m.draft_color == 0x00abff
+    }
+    for t in ["", "#", "#abcdef0", "ff0", "GG0000", "##ffffff", "検索"] {
+        let _ = m.apply(.Hex(t.clone()), 0)
+        assert !m.apply(.SaveColor, 0).look && m.editing_color && !m.look.personal
+    }
+    let _ = m.apply(.Channel(8, 15.0), 0)
+    assert m.code == "#000FFF"
+    let _ = m.apply(.Hex("a1b2c3"), 0)
+    assert m.apply(.SaveColor, 0).look
+    assert Look.decode(m.look.encode()).custom == 0xa1b2c3 && m.query == "test"
+}
+
+priv fn settings_page(m: Model, mut v: ui.View<Msg>) {
+    draw_list(m, mut v) { mut v => desktop_search(m, mut v) }
+}
+
+test "the code input can be focused at the Android overlay id" {
+    let m = Model.new(sokkicore.Book.new(), .Desktop)
+    let _ = m.apply(.Settings, 0)
+    let _ = m.apply(.Customize, 0)
+    let w = ui.Scene.open<Msg>(4096, 393.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(m, mut sh, ui.OutlineText {}, settings_page)
+    w.input_with(mut m, .Focus { id: code_id() }, settings_page, ignore)
+    assert w.focused() == code_id()
+}

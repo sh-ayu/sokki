@@ -162,7 +162,7 @@ priv fn choice(m: Model, key: str, name: str, on: bool, face: u8, p: Palette, re
 }
 
 /// テーマはその色で刷った帯を、書体はその書体で書いた名前を並べる。説明は付けない。
-priv fn draw_settings(m: Model, mut v: ui.View<Msg>) {
+priv fn draw_settings(m: Model, mut v: ui.View<Msg>, field: |mut ui.View<Msg>| -> ()) {
     let phone = m.platform == .Phone
     let side = if phone { 24.0 } else { 22.0 }
     let here = m.look.palette()
@@ -173,7 +173,7 @@ priv fn draw_settings(m: Model, mut v: ui.View<Msg>) {
             let p = t.palette()
             choice(m, t.id(), t.name(), !m.look.personal && t == m.look.theme, text, p, rgb(p.ground), rgb(p.lift), .UseTheme(t), mut v)
         }
-        color_editor(m, side, mut v)
+        color_editor(m, side, mut v, field)
         if m.materials {
             heading(m, "backs", "背景", side, mut v)
             for b in BACKS { choice(m, b.id(), b.name(), b == m.look.back, text, here, ui.Color.clear(), m.look.raise(), .UseBack(b), mut v) }

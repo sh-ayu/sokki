@@ -84,7 +84,7 @@ APK の署名鍵は、最初のビルドで `~/.android/sokki.keystore` に作�
 <img src="docs/settings.png" width="46%" alt="テーマ5色とフォント4種の設定画面">
 
 - **テーマ**: 深緑、墨、紺、小豆、白
-- **背景**（Windows 11 22H2 以降）: 単色、Mica、Acrylic（すりガラス）。「カスタム」で RGB を調整して「適用」を押すと、好きな色と組み合わせられます
+- **背景**（Windows 11 22H2 以降）: 単色、Mica、Acrylic（すりガラス）。「カスタム」で カラーコード（#RRGGBB）を入力するか RGB を調整し、「適用」を押すと、好きな色と組み合わせられます
 - **フォント**: ゴシック（Gen Interface JP）、丸ゴシック（Zen Maru Gothic）、明朝（Zen Old Mincho）、システム
 
 ## ホットキーを変える

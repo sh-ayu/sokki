@@ -171,6 +171,7 @@ priv fn update(mut s: State, move msg: sokkiview.Msg, mut cmds: ui.Cmds<sokkivie
         .ShowList => {
             s.list_open = true
             s.list.settings = false
+            s.list.editing_color = false
             s.list.tidy()
             clock(mut s)
             start_sync(mut s)

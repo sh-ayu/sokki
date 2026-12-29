@@ -11,7 +11,7 @@ pub enum Msg {
     ShowList, HideList, Search(str), Pick(sokkicore.Filter), More
     Toggle(str), Restore(str), Remove(str), Open(str), Undo
     Settings, UseTheme(Theme), UseFace(Face), UseBack(Back)
-    Customize, Channel(u32, f32), SaveColor, Tick, Poll
+    Customize, Hex(str), Channel(u32, f32), SaveColor, Tick, Poll
 }
 
 pub struct Model {
@@ -21,9 +21,10 @@ pub struct Model {
     pub query: str = ""
     pub limit: u64 = 100
     pub look: Look = Look {}
-    /// 一覧の代わりに設定を出している。
+    pub code: str = ""
     pub draft_color: u32 = 0x345465
     pub editing_color: bool = false
+    /// 一覧の代わりに設定を出している。
     pub settings: bool = false
     /// 背景の材質を選べる端末か。
     pub materials: bool = false
@@ -63,14 +64,19 @@ pub fn Model.tidy(mut m: Model) {
 pub fn Model.apply(mut m: Model, move msg: Msg, now: i64) -> Effect {
     match move msg {
         .Search(t) => { m.query = move t; m.limit = PAGE }
-        .Pick(f) => { m.filter = f; m.settings = false; m.tidy() }
+        .Pick(f) => { m.filter = f; m.settings = false; m.editing_color = false; m.tidy() }
         .Settings => { m.editing_color = false; m.settings = true; m.tidy() }
-        .Customize => { m.draft_color = m.look.custom; m.editing_color = !m.editing_color }
+        .Customize => { m.draft_color = m.look.custom; m.code = hex_color(m.draft_color); m.editing_color = !m.editing_color }
+        .Hex(t) => {
+            m.code = move t
+            if parse_color(m.code) is .Some(c) { m.draft_color = c }
+        }
         .Channel(shift, value) => {
             let n = (value + 0.5).to_u32()
-            if n <= 255 && shift <= 16 { m.draft_color = (m.draft_color & (0xffffff ^ (255u32 << shift))) | (n << shift) }
+            if n <= 255 && shift <= 16 { m.draft_color = (m.draft_color & (0xffffff ^ (255u32 << shift))) | (n << shift); m.code = hex_color(m.draft_color) }
         }
         .SaveColor => {
+            if !m.editing_color || parse_color(m.code) is .None { return Effect {} }
             m.look.custom = m.draft_color
             m.look.personal = true
             m.editing_color = false
@@ -311,7 +317,7 @@ pub fn draw_list(m: Model, mut v: ui.View<Msg>, search: |mut ui.View<Msg>| -> ()
             if !m.settings { v.col("find", ui.Box { style: find }) { mut v => search(mut v) } }
             if !said.is_empty() { v.text_box("status", said, .Fill, .Hug, note) }
         }
-        if m.settings { draw_settings(m, mut v) } else { v.scroll("rows", ui.Box { h: .Fill }) { mut v =>
+        if m.settings { draw_settings(m, mut v, search) } else { v.scroll("rows", ui.Box { h: .Fill }) { mut v =>
             if shown.is_empty() { v.text_box("empty", empty_text(m), .Fill, .Hug, blank) }
             let n = if shown.len() < m.limit { shown.len() } else { m.limit }
             for k in 0..n { draw_row(m, m.book.items[shown[k]], mut v) }
@@ -332,6 +338,11 @@ pub fn draw_list(m: Model, mut v: ui.View<Msg>, search: |mut ui.View<Msg>| -> ()
 }
 
 pub fn desktop_search(m: Model, mut v: ui.View<Msg>) {
+    if m.editing_color {
+        let st = v.style(code_style(m))
+        v.field("code", "カラーコード", m.code, ui.FieldSpec { h: .Fixed(40.0), style: st }) { move t => .Hex(move t) }
+        return
+    }
     let st = v.style(search_style(m.look, !m.query.is_empty()))
     v.field("search", "検索", m.query, ui.FieldSpec { h: .Fixed(36.0), style: st }) { move t => .Search(move t) }
 }

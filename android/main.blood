@@ -64,9 +64,9 @@ pub fn reader(handle: u64, mut out: [u8]) -> u64 {
 pub fn editor(handle: u64, mut out: [u8]) -> u64 {
     let bytes = std.hot.with_box<App, Vec<u8>>(handle) { a =>
         let none: Vec<u8> = []
-        let n = a.screen.search.write(a.surface, sokkiview.search_id(), mut none)
+        let n = a.screen.search.write(a.surface, editor_id(a.screen.model), mut none)
         let full = Vec.filled(n, 0u8)
-        let _ = a.screen.search.write(a.surface, sokkiview.search_id(), mut full)
+        let _ = a.screen.search.write(a.surface, editor_id(a.screen.model), mut full)
         full
     }
     give(bytes, mut out)
@@ -94,14 +94,22 @@ priv fn append(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoErro
 }
 
 /// OS の入力欄は、案内文も本文も自分の色と書体で描く。
+priv fn editor_id(m: sokkiview.Model) -> ui.Id {
+    if m.editing_color { sokkiview.code_id() } else { sokkiview.search_id() }
+}
+
 priv fn dress(mut a: App) {
     let l = a.screen.model.look
-    let p = l.base()
+    let m = a.screen.model
+    let value = if m.editing_color { m.code } else { m.query }
+    if a.screen.search.value != value { a.screen.search.set(value.clone(), value.len(), value.len()) }
+    a.screen.search.placeholder = if m.editing_color { "#RRGGBB" } else { "検索" }
+    let p = if m.editing_color { sokkiview.code_palette(m) } else { l.base() }
     a.screen.search.face = l.face.text()
     a.screen.search.rgb = if a.screen.search.value.is_empty() { p.quiet } else { p.ink }
     a.screen.search.hint_rgb = p.quiet
     a.screen.search.caret_rgb = .Some(p.mark)
-    a.surface.inner.shell.core.theme = if p.light { .Light } else { .Dark }
+    a.surface.inner.shell.core.theme = if l.base().light { .Light } else { .Dark }
 }
 
 priv fn act(mut a: App, move msg: sokkiview.Msg) needs { std.sys.Fs, std.sys.Clock, Java } {
@@ -124,7 +132,10 @@ priv fn act(mut a: App, move msg: sokkiview.Msg) needs { std.sys.Fs, std.sys.Clo
 }
 
 priv fn draw(s: Screen, mut v: ui.View<sokkiview.Msg>) {
-    sokkiview.draw_list(s.model, mut v) { mut v => s.search.declare(mut v, "search", "検索", sokkiview.search_style(s.model.look, !s.search.value.is_empty())) }
+    sokkiview.draw_list(s.model, mut v) { mut v =>
+        if s.model.editing_color { s.search.declare(mut v, "code", "カラーコード", sokkiview.code_style(s.model)) }
+        else { s.search.declare(mut v, "search", "検索", sokkiview.search_style(s.model.look, !s.search.value.is_empty())) }
+    }
 }
 
 priv fn on(mut s: Screen, move msg: sokkiview.Msg, move cmds: ui.Cmds<sokkiview.Msg>) -> ui.Cmds<sokkiview.Msg> {
@@ -181,7 +192,8 @@ priv fn take(mut a: App, handle: u64, ev: ui.engine.HostEvent, text: [u8]) -> u3
             }
         }
         ui.android.EV_EDIT | ui.android.EV_EDITOR_HEIGHT => {
-            if a.screen.search.receive(sokkiview.search_id(), ev, text) { act(mut a, .Search(a.screen.search.value.clone())) }
+            if a.screen.search.receive(editor_id(a.screen.model), ev, text) { if a.screen.model.editing_color { act(mut a, .Hex(a.screen.search.value.clone())) }
+                else { act(mut a, .Search(a.screen.search.value.clone())) } }
         }
         ui.android.EV_SUBMIT => a.surface.inner.window.input_with(mut a.screen, .Focus { id: ui.Id.none() }, draw, on)
         ui.android.EV_ACCESS => { let _ = a.surface.reader_enabled(ev) }
@@ -195,7 +207,7 @@ priv fn take(mut a: App, handle: u64, ev: ui.engine.HostEvent, text: [u8]) -> u3
     dress(mut a)
     if ev.kind == ui.engine.EV_TICK {
         a.surface.step(a.screen, handle)
-        a.typing = a.surface.overlay(sokkiview.search_id())
+        a.typing = a.surface.overlay(editor_id(a.screen.model))
         a.surface.show(handle)
     } else { a.surface.inner.window.invalidate() }
     a.surface.requests(if a.typing { 1 } else { 0 }, false)
